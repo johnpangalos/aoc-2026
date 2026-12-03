@@ -1,0 +1,9 @@
+{
+  "lsp": {
+    "rust-analyzer": {
+      "initialization_options": {
+        "linkedProjects": ["day_01/part_1.rs","day_01/part_2.rs","day_02/part_1.rs","day_02/part_2.rs"]
+      }
+    }
+  }
+}
