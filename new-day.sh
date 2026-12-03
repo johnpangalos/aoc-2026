@@ -30,7 +30,7 @@ edition = "2024"
 ---
 
 fn main() {
-    let input = include_str!("input.txt");
+    let input = std::io::read_to_string(std::io::stdin()).unwrap();
     let answer = input.lines().count();
     println!("{answer}");
 }

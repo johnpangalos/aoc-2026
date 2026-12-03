@@ -8,7 +8,9 @@ edition = "2024"
 const PATTERN: &str = "roygbv";
 
 fn main() {
-    let program: &str = include_str!("input.txt").lines().next().unwrap();
+    let input = std::io::read_to_string(std::io::stdin()).unwrap();
+    let program: &str = input
+        .lines().next().unwrap();
 
     let mut counts = [0usize; 6];
     for c in program.chars() {
