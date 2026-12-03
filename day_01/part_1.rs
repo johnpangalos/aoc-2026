@@ -9,7 +9,7 @@ rustc-hash = { version = "2.1.1" }
 use rustc_hash::FxHashMap;
 
 fn main() {
-    let input = include_str!("input.txt");
+    let input = std::io::read_to_string(std::io::stdin()).unwrap();
     let mut hash: FxHashMap<usize, usize> = FxHashMap::default();
     for num in input.lines().map(|l| l.parse().unwrap()) {
         *hash.entry(num).or_default() += 1;

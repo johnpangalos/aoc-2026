@@ -6,7 +6,9 @@ edition = "2024"
 
 const PATTERN: &str = "roygbv";
 fn main() {
-    let program: &str = include_str!("input.txt").lines().next().unwrap();
+    let input = std::io::read_to_string(std::io::stdin()).unwrap();
+    let program: &str = input
+        .lines().next().unwrap();
 
     let mut pos = 0;
     let mut total = 0;
@@ -21,5 +23,5 @@ fn main() {
         }
         pos = total % 6;
     }
-    println!("total: {}", total);
+    println!("{total}");
 }
