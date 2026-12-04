@@ -5,7 +5,6 @@ name = "day_01_part_1"
 edition = "2024"
 ---
 #![cfg_attr(target_os = "wasi", no_std, no_main)]
-#![allow(unexpected_cfgs)]
 
 // Natively this uses aoc.rs's std I/O; on wasm it has its own, below, so the
 // counts can share a 4 KiB page with the I/O state.
@@ -117,52 +116,36 @@ mod wasi {
         fn fd_write(fd: u32, iovs: *const Iovec, iovs_len: usize, nwritten: *mut usize) -> u16;
     }
 
-    // The board caps input at 1 MiB; the spare byte detects anything longer,
-    // which traps.
+    // The board caps input at 1 MiB; anything longer traps.
     const CAP: usize = 1 << 20;
 
-    // All mutable state in one static, in one 4 KiB page, so the run touches
-    // as few fresh pages as possible (each first touch is a page fault). Its
-    // first touch is the iovec store before the first fd_read, a write, so
-    // the page takes one fault, not a zero-page read fault then a copy.
-    #[cfg(not(d02_chunk))]
+    // Bytes per read: the rest of State's first 4 KiB page.
+    const BUF: usize = 4096 - 40 - 1000;
+
+    // All mutable state in one static whose first 4 KiB page is all a normal
+    // run touches. On x86 Wasmtime a fresh page costs about as much as an
+    // extra fd_read, so reading through this one page (4 reads for an 8 KiB
+    // input) beat reading the whole input into fresh pages (3 pages, 2 reads)
+    // in the x86 bench (D02). The page's first touch is the iovec store
+    // before the first fd_read, a write, so it takes one fault, not a
+    // zero-page read fault and then a copy. ST is the only static, right
+    // after the 16 KiB stack, so it starts on a page boundary.
     #[repr(C)]
     struct State {
         iov: Iovec,
         nio: usize,
         // The answer's digits: u64::MAX has 20, plus the newline.
         out: [u8; 24],
-        counts: [u32; 1000],
-    }
-    #[cfg(not(d02_chunk))]
-    const _: () = assert!(core::mem::size_of::<State>() <= 4096);
-    #[cfg(not(d02_chunk))]
-    static mut ST: State =
-        State { iov: Iovec { buf: core::ptr::null(), len: 0 }, nio: 0, out: [0; 24], counts: [0; 1000] };
-
-    #[cfg(all(d02_chunk, d02_u8))]
-    type C = u8;
-    #[cfg(all(d02_chunk, not(d02_u8)))]
-    type C = u16;
-    #[cfg(d02_chunk)]
-    const PAGES: usize = if cfg!(d02_1pg) { 1 } else { 2 };
-    #[cfg(d02_chunk)]
-    const BUF: usize = PAGES * 4096 - 40 - 1000 * core::mem::size_of::<C>();
-    #[cfg(d02_chunk)]
-    #[repr(C)]
-    struct State {
-        iov: Iovec,
-        nio: usize,
-        out: [u8; 24],
+        // Set once any count wraps.
         ovf: u32,
-        counts: [C; 1000],
+        // Low bytes of the counts: u8 so counts and buf fit in one page.
+        counts: [u8; 1000],
         buf: [u8; BUF],
-        // High parts of counts, touched only once some count wraps.
+        // High parts of the counts (a 1 MiB input has at most 262144 lines,
+        // 1024 << 8), on the next page: touched only once some count wraps.
         hi: [u16; 1000],
     }
-    #[cfg(d02_chunk)]
-    const _: () = assert!(core::mem::offset_of!(State, hi) == PAGES * 4096);
-    #[cfg(d02_chunk)]
+    const _: () = assert!(core::mem::offset_of!(State, hi) == 4096);
     static mut ST: State = State {
         iov: Iovec { buf: core::ptr::null(), len: 0 },
         nio: 0,
@@ -172,11 +155,6 @@ mod wasi {
         buf: [0; BUF],
         hi: [0; 1000],
     };
-
-    unsafe extern "C" {
-        // Set by wasm-ld: the end of the statics, where nothing else lives.
-        static __heap_base: u8;
-    }
 
     // One fd_read/fd_write of `len` bytes at `buf` on `fd`; returns how many
     // bytes it moved. Any error traps.
@@ -197,40 +175,6 @@ mod wasi {
             }
             *nio
         }
-    }
-
-    // Reads all of stdin from the end of the statics on (right after ST, in
-    // the same page), growing memory as it fills; returns the input. Each
-    // read is checked at the top of the loop, so len ends up <= CAP.
-    #[cfg(not(d02_chunk))]
-    fn read_stdin() -> &'static [u8] {
-        use core::arch::wasm32::{memory_grow, memory_size};
-        const PAGE: usize = 65536;
-        // Outside every Rust object: made from the plain address.
-        let start: *mut u8 =
-            core::ptr::with_exposed_provenance_mut((&raw const __heap_base).expose_provenance());
-        let mut len = 0;
-        loop {
-            if len > CAP {
-                unreachable();
-            }
-            let mut room = memory_size(0) * PAGE - (start as usize + len);
-            if room == 0 {
-                if memory_grow(0, len / PAGE + 1) == usize::MAX {
-                    unreachable();
-                }
-                room = memory_size(0) * PAGE - (start as usize + len);
-            }
-            // SAFETY: start + len .. + room is inside memory and owned by
-            // nothing else.
-            let n = syscall(fd_read, 0, unsafe { start.add(len) }, room.min(CAP + 1 - len));
-            if n == 0 {
-                break;
-            }
-            len += n;
-        }
-        // SAFETY: start[..len] was written above and is not written again.
-        unsafe { core::slice::from_raw_parts(start, len) }
     }
 
     fn answer(mut n: u64) {
@@ -266,23 +210,10 @@ mod wasi {
         unreachable()
     }
 
-    #[cfg(not(d02_chunk))]
     #[unsafe(no_mangle)]
     extern "C" fn _start() {
-        let input = read_stdin();
-        // SAFETY: counts is only reached through this reference meanwhile.
-        let counts = unsafe { &mut *(&raw mut ST.counts) };
-        let mut p = Parse { n: 0, digits: false };
-        let mut inc = |n: usize| counts[n] += 1;
-        p.feed(input, &mut inc);
-        p.finish(&mut inc);
-        answer(top3_product(|n| counts[n]));
-    }
-
-    #[cfg(d02_chunk)]
-    #[unsafe(no_mangle)]
-    extern "C" fn _start() {
-        // SAFETY: the fields are only reached through these references meanwhile.
+        // SAFETY: these fields are only reached through these references
+        // meanwhile (buf through a slice that dies before the next read).
         let counts = unsafe { &mut *(&raw mut ST.counts) };
         let hi = unsafe { &mut *(&raw mut ST.hi) };
         let ovf = unsafe { &mut *(&raw mut ST.ovf) };
@@ -306,15 +237,14 @@ mod wasi {
             if n > BUF || total > CAP {
                 unreachable();
             }
-            // SAFETY: buf[..n] was just written; the slice dies before the next read.
+            // SAFETY: buf[..n] was just written by fd_read.
             p.feed(unsafe { core::slice::from_raw_parts(buf, n) }, &mut inc);
         }
         p.finish(&mut inc);
-        let bits = 8 * core::mem::size_of::<C>() as u32;
         if *ovf == 0 {
             answer(top3_product(|n| counts[n] as u32));
         } else {
-            answer(top3_product(|n| counts[n] as u32 | (hi[n] as u32) << bits));
+            answer(top3_product(|n| counts[n] as u32 | (hi[n] as u32) << 8));
         }
     }
 }
