@@ -1,0 +1,69 @@
+/*
+ * Metric-matched fallbacks for the web fonts.
+ *
+ * Until Inter, Crimson Pro and Fira Code arrive, text renders in a local font
+ * resized with size-adjust and the ascent/descent/line-gap overrides so it
+ * takes the same space as the web font. When the web font swaps in, glyphs
+ * change but nothing reflows.
+ *
+ * The values come from the fonts' own metrics, per weight (400 against the
+ * regular local face, 600 against the bold one): size-adjust is the ratio of
+ * average character widths (weighted by English letter frequency), and the
+ * overrides are the web font's hhea ascent/descent/lineGap divided by it.
+ * Liberation Sans / Arimo, Gelasio and Liberation Mono / Cousine are
+ * metric-compatible with Arial, Georgia and Courier New, so the same numbers
+ * hold on Linux and Android where those are installed.
+ */
+
+@font-face {
+  font-family: "Inter Fallback";
+  font-weight: 400;
+  src: local("Arial"), local("ArialMT"), local("Liberation Sans"), local("Arimo");
+  size-adjust: 107.48%;
+  ascent-override: 90.14%;
+  descent-override: 22.44%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: "Inter Fallback";
+  font-weight: 500 700;
+  src: local("Arial Bold"), local("Arial-BoldMT"), local("Liberation Sans Bold"), local("Arimo Bold");
+  size-adjust: 101.32%;
+  ascent-override: 95.61%;
+  descent-override: 23.81%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: "Crimson Pro Fallback";
+  font-weight: 400;
+  src: local("Georgia"), local("Gelasio");
+  size-adjust: 90.7%;
+  ascent-override: 98.84%;
+  descent-override: 23.69%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: "Crimson Pro Fallback";
+  font-weight: 500 700;
+  src: local("Georgia Bold"), local("Georgia-Bold"), local("Gelasio Bold");
+  size-adjust: 80.83%;
+  ascent-override: 110.9%;
+  descent-override: 26.58%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: "Fira Code Fallback";
+  src: local("Courier New"), local("CourierNewPSMT"), local("Liberation Mono"), local("Cousine");
+  size-adjust: 99.98%;
+  ascent-override: 99.02%;
+  descent-override: 32.21%;
+  line-gap-override: 0%;
+}
+
+:root {
+  --font-sans: "Inter", "Inter Fallback", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: "Crimson Pro", "Crimson Pro Fallback", ui-serif, Georgia, serif;
+  --font-mono: "Fira Code", "Fira Code Fallback", ui-monospace, Menlo, Consolas, monospace;
+}

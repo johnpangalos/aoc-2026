@@ -16,9 +16,28 @@ import "@fontsource/inter/400.css";
 import "@fontsource/inter/600.css";
 import "@fontsource/fira-code/400.css";
 import "@workers-comp/ui/styles.css";
+import "./fonts.css";
 import "./app.css";
 
+// The Latin faces the pages use. Preloading them starts the downloads
+// with the HTML instead of after the stylesheet is parsed. Vite resolves these
+// to the same hashed files the @fontsource CSS points at.
+import crimsonPro400 from "@fontsource/crimson-pro/files/crimson-pro-latin-400-normal.woff2?url";
+import crimsonPro600 from "@fontsource/crimson-pro/files/crimson-pro-latin-600-normal.woff2?url";
+import inter400 from "@fontsource/inter/files/inter-latin-400-normal.woff2?url";
+import inter600 from "@fontsource/inter/files/inter-latin-600-normal.woff2?url";
+import firaCode400 from "@fontsource/fira-code/files/fira-code-latin-400-normal.woff2?url";
+
 import type { Route } from "./+types/root";
+
+export const links: Route.LinksFunction = () =>
+  [crimsonPro400, crimsonPro600, inter400, inter600, firaCode400].map((href) => ({
+    rel: "preload",
+    href,
+    as: "font",
+    type: "font/woff2",
+    crossOrigin: "anonymous",
+  }));
 
 const pages = [
   { to: "/", label: "The harness" },
