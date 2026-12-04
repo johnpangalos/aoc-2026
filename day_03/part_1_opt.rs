@@ -3,10 +3,6 @@
 [package]
 name = "day_03_part_1"
 edition = "2024"
-[package.metadata.wasm]
-# Its frame holds the 256 KiB list of every '#' (MAX_HASH x usize), plus
-# 16 KiB for the rest (build-wasm.sh reads this).
-stack-size = 278528
 ---
 #![cfg_attr(target_os = "wasi", no_std, no_main)]
 
@@ -20,9 +16,30 @@ use core::mem::MaybeUninit;
 // '\n' 0x0a, '\r' 0x0d), so `w & w >> 5 & ONES` marks exactly the '#'.
 const ONES: u64 = 0x0101_0101_0101_0101;
 
-// Room for the grid's '#'; a grid with nearly this many or more panics
-// (traps under wasm).
-const MAX_HASH: usize = 1 << 16;
+// Room for one row's '#' (the list holds one row at a time, plus the few
+// '#' of the next row scanned with its end). A row with more is counted by
+// `big_row_squares` straight from the input. 8 KiB fits the default wasm
+// stack.
+const MAX_ROW: usize = 2048;
+
+// row_squares for the row of g[start..end] (a row with too many '#' for
+// the list), reading the '#' from the input. Same bound on `below` as
+// row_squares, so every lookup is in bounds.
+fn big_row_squares(g: &[u8], start: usize, end: usize, stride: usize) -> usize {
+    let Some(last) = (start..end).rev().find(|&x| g[x] == b'#') else { return 0 };
+    let below = (g.len() - 1 - last) / stride;
+    let mut count = 0;
+    for p in start..=last {
+        if g[p] != b'#' {
+            continue;
+        }
+        for q in p + 1..=last.min(p + below) {
+            let down = (q - p) * stride;
+            count += (g[q] & g[p + down] & g[q + down] == b'#') as usize;
+        }
+    }
+    count
+}
 
 // Counts the squares whose top corners are the '#' at offsets `xs` (in
 // order) of one row. The grid is rectangular, so every row is `stride`
@@ -66,16 +83,19 @@ unsafe fn written(xs: &[MaybeUninit<usize>], n: usize) -> &[usize] {
 fn solve(g: &[u8]) -> usize {
     let len = g.len();
     let stride = g.iter().position(|&b| b == b'\n').map_or(len + 1, |i| i + 1);
-    // Every '#' offset, in order. Left uninitialised: zeroing it would
-    // touch 256 KiB of fresh wasm memory, and every fresh 4 KiB page costs
-    // about 2 us, more than the whole solve. Only xs[..n] is ever read;
-    // xs[n] and xs[n + 1] may hold junk.
-    let mut xs = [const { MaybeUninit::<usize>::uninit() }; MAX_HASH];
+    // The '#' offsets of the rows not yet counted, in order. Left
+    // uninitialised: only xs[..n] is ever read; xs[n] and xs[n + 1] may
+    // hold junk.
+    let mut xs = [const { MaybeUninit::<usize>::uninit() }; MAX_ROW];
     let mut n = 0;
-    // Pass 1: find them, 8 bytes at a time. Unpredictable branches cost
-    // more than the work here, so the first two '#' of each 8 bytes are
-    // stored unconditionally (n only moves past real ones); only the
-    // rare third and later take the loop.
+    let mut row = 0;
+    let mut count = 0;
+    // The row whose '#' overflowed xs, if any (usize::MAX: none).
+    let mut big = usize::MAX;
+    // Find them, 8 bytes at a time. Unpredictable branches cost more than
+    // the work here, so the first two '#' of each 8 bytes are stored
+    // unconditionally (n only moves past real ones); only the rare third
+    // and later take the loop.
     let mut i = 0;
     while i < len {
         let w = match g.get(i..i + 8) {
@@ -84,6 +104,13 @@ fn solve(g: &[u8]) -> usize {
             None => g[i..].iter().rev().fold(0, |w, &b| w << 8 | b as u64),
         };
         let mut found = w & w >> 5 & ONES;
+        if n > MAX_ROW - 8 {
+            // Every entry is the current row's (finished rows are counted
+            // as soon as the scan passes them): drop them and count the
+            // row from the input instead.
+            n = 0;
+            big = row;
+        }
         xs[n].write(i + (found.trailing_zeros() >> 3) as usize);
         n += (found != 0) as usize;
         found &= found.wrapping_sub(1);
@@ -96,21 +123,30 @@ fn solve(g: &[u8]) -> usize {
             found &= found - 1;
         }
         i += 8;
-    }
-    // SAFETY: xs[..n] were all written above.
-    let xs = unsafe { written(&xs, n) };
-    // Pass 2: row by row.
-    let mut count = 0;
-    let mut a = 0;
-    let mut row = 0;
-    while a < n {
-        let mut e = a;
-        while e < n && xs[e] < row + stride {
-            e += 1;
+        // Count every row the scan has passed (all of its '#' are in), and
+        // at the end every row left. One call site: with two, LLVM
+        // outlines row_squares' caller and it gets slower.
+        let done = i >= len;
+        if done || row + stride <= i {
+            // SAFETY: xs[..n] were all written since n was last set.
+            let cur = unsafe { written(&xs, n) };
+            let mut a = 0;
+            while a < n && (done || row + stride <= i) {
+                let mut e = a;
+                while e < n && cur[e] < row + stride {
+                    e += 1;
+                }
+                count += if row == big {
+                    big_row_squares(g, row, len.min(row + stride), stride)
+                } else {
+                    row_squares(g, &cur[a..e], stride)
+                };
+                a = e;
+                row += stride;
+            }
+            xs.copy_within(a..n, 0);
+            n -= a;
         }
-        count += row_squares(g, &xs[a..e], stride);
-        a = e;
-        row += stride;
     }
     count
 }
