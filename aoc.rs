@@ -59,7 +59,21 @@ mod imp {
     // The leaderboard caps input at 1 MiB (the run-my-wasm homepage says
     // input is "up to 1.00 MiB"). The spare byte detects anything longer,
     // which traps instead of being answered from a truncated read.
+    #[cfg(not(feature = "chunked"))]
     const CAP: usize = 1 << 20;
+
+    // State fills exactly one 4 KiB page: 37 bytes of fields, then `buf`.
+    // There is no 1 MiB static buffer: every page of initial memory costs
+    // at instantiation (~0.9 us each in workerd), so the input lives in
+    // `buf` and runs on past the end of State into memory grown on demand.
+    const BUF: usize = 4096 - 37;
+    const _: () = assert!(core::mem::offset_of!(State, buf) + BUF == 4096);
+
+    unsafe extern "C" {
+        // Set by wasm-ld: the end of the statics (and the stack), where
+        // nothing else lives; this file's code is the only user of it.
+        static __heap_base: u8;
+    }
 
     // All of the module's mutable state, in one static so the small fields
     // sit right before the input: a run touches as few fresh 4 KiB memory
@@ -74,14 +88,14 @@ mod imp {
         len: usize,
         // The answer's digits: u64::MAX has 20, plus the newline.
         out: [MaybeUninit<u8>; 21],
-        buf: [u8; CAP + 1],
+        buf: [u8; BUF],
     }
     static mut ST: State = State {
         iov: Iovec { buf: core::ptr::null(), len: 0 },
         nio: MaybeUninit::uninit(),
         len: 0,
         out: [MaybeUninit::uninit(); 21],
-        buf: [0; CAP + 1],
+        buf: [0; BUF],
     };
 
     // Runs one fd_read/fd_write of `len` bytes at `buf` on `fd`; returns how
@@ -106,21 +120,46 @@ mod imp {
         }
     }
 
-    // Fills the buffer from stdin. Runs once, before `main`, so nothing
-    // borrows it while it is written and `input()` only ever hands out shared
-    // slices. Every read is checked at the top of the loop, so len ends up
-    // <= CAP even if the runtime reports more bytes than it was asked for.
+    // Where the input starts: `buf`, so the small fields and the input's
+    // first bytes share a page, when ST is the last static and the input
+    // can run on past it; otherwise the end of the statics.
+    #[cfg(not(feature = "chunked"))]
+    fn input_start() -> *mut u8 {
+        let buf = unsafe { &raw mut ST.buf }.cast::<u8>();
+        let heap = (&raw const __heap_base).cast_mut();
+        if buf.wrapping_add(BUF) == heap { buf } else { heap }
+    }
+
+    // Fills memory from input_start() with stdin, growing memory as it
+    // fills. Runs once, before `main`, so nothing borrows the input while
+    // it is written and `input()` only ever hands out shared slices. Every
+    // read is checked at the top of the loop, so len ends up <= CAP even if
+    // the runtime reports more bytes than it was asked for.
     #[cfg(not(feature = "chunked"))]
     fn read_stdin() {
-        let buf = unsafe { &raw mut ST.buf }.cast::<u8>();
+        use core::arch::wasm32::{memory_grow, memory_size};
+        const PAGE: usize = 65536;
+        let start = input_start();
         let mut len = 0;
         loop {
             if len > CAP {
                 unreachable();
             }
-            // SAFETY: len <= CAP, so buf + len and the CAP + 1 - len bytes
-            // after it are inside the buffer.
-            let n = syscall(fd_read, 0, unsafe { buf.add(len) }, CAP + 1 - len);
+            // Room up to the end of memory. Nothing else uses memory from
+            // `start` on: it is either the tail of `buf` or past every
+            // static and the stack.
+            let mut room = memory_size(0) * PAGE - (start as usize + len);
+            if room == 0 {
+                // Full: grow by about as much as the input holds so far
+                // (at least a page), so a 1 MiB input takes ~5 grows.
+                if memory_grow(0, len / PAGE + 1) == usize::MAX {
+                    unreachable();
+                }
+                room = memory_size(0) * PAGE - (start as usize + len);
+            }
+            // SAFETY: start + len is inside memory, and the next room bytes
+            // are too; none of them belong to anything else (above).
+            let n = syscall(fd_read, 0, unsafe { start.add(len) }, room.min(CAP + 1 - len));
             if n == 0 {
                 break;
             }
@@ -131,16 +170,15 @@ mod imp {
 
     #[cfg(not(feature = "chunked"))]
     pub fn input() -> &'static [u8] {
-        // SAFETY: the buffer is no longer written once `main` runs, and
-        // len <= CAP.
-        unsafe { core::slice::from_raw_parts((&raw const ST.buf).cast::<u8>(), ST.len) }
+        // SAFETY: start[..len] was written by read_stdin and is no longer
+        // written once `main` runs; len <= CAP.
+        unsafe { core::slice::from_raw_parts(input_start(), ST.len) }
     }
 
-    // Bytes per chunk: the state before `buf` plus one chunk fill exactly
-    // one 4 KiB page, as ST starts on a page boundary (it is the first
-    // static, right after the 1 MiB stack).
+    // Bytes per chunk: all of `buf`, so ST is one 4 KiB page, as ST starts
+    // on a page boundary (it is the first static, right after the stack).
     #[cfg(feature = "chunked")]
-    const CHUNK: usize = 4096 - core::mem::offset_of!(State, buf);
+    const CHUNK: usize = BUF;
     // The native for_each_chunk mirrors this size; keep the two in step.
     #[cfg(feature = "chunked")]
     const _: () = assert!(CHUNK == super::NATIVE_CHUNK);
@@ -158,7 +196,7 @@ mod imp {
             if n > CHUNK {
                 unreachable();
             }
-            // SAFETY: buf[..n] (n <= CHUNK < CAP) was just written by
+            // SAFETY: buf[..n] (n <= CHUNK) was just written by
             // fd_read, and nothing else refers to it: with this feature there
             // is no input(), and the slice handed to f can't outlive this
             // call, so the next fd_read doesn't write under a live borrow.
