@@ -3,6 +3,10 @@
 [package]
 name = "day_03_part_1"
 edition = "2024"
+[package.metadata.wasm]
+# Its frame holds the 256 KiB list of every '#' (MAX_HASH x usize), plus
+# 16 KiB for the rest (build-wasm.sh reads this).
+stack-size = 278528
 ---
 #![cfg_attr(target_os = "wasi", no_std, no_main)]
 
