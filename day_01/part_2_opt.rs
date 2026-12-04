@@ -22,10 +22,11 @@ fn main() {
     // After the xor, each line's bytes (low first) are 0..=9, 0..=9, 0..=9,
     // 0 exactly when they were three ASCII digits and '\n'. Adding 6 sets
     // bit 4 of a 0x0a..=0x0f lane; any other bad lane has a bit in the mask
-    // already, and a carry out of a lane needs a lane >= 0xfa, which does.
+    // already, and a carry out of a lane (or of the u64) needs a lane >= 0xfa,
+    // which does.
     while let [a, b, c, d, e, f, g, h, tail @ ..] = rest {
         let x = u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h]) ^ 0x0a30_3030_0a30_3030;
-        if (x | (x + 0x0006_0606_0006_0606)) & 0xfff0_f0f0_fff0_f0f0 != 0 {
+        if (x | x.wrapping_add(0x0006_0606_0006_0606)) & 0xfff0_f0f0_fff0_f0f0 != 0 {
             break;
         }
         for w in [x as u32, (x >> 32) as u32] {
@@ -66,8 +67,8 @@ fn main() {
     // Counts are read two at a time as one u64 (lane 0 = even number). A
     // pair is looked at closely only if a lane holds 1 <= c < t, where t is
     // the count of the current third lowest: numbers only grow, so a later
-    // count >= t can never rank below it. Counts stay below 2^31 (input is
-    // at most 1 MiB), so with each lane's top bit set first, the lane-wise
+    // count >= t can never rank below it. Counts stay below 2^31 (that many
+    // lines would take 4 GiB; wasm input is at most 1 MiB), so with each lane's top bit set first, the lane-wise
     // subtractions below never borrow across lanes.
     const H: u64 = 0x8000_0000_8000_0000;
     const L: u64 = 0x0000_0001_0000_0001;
