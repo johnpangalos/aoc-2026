@@ -70,3 +70,14 @@ within +-0.3 us of b_simd2881. The scatter/I-O dominates, not ALU. Scalar parse 
 us vs SIMD, scalar top-3 ~+1.5 us (agrees with D04). Relaxed SIMD would also need build-wasm.sh
 to pass --enable-relaxed-simd to wasm-opt and the board to accept it: not worth it. SIMD +
 chunked (2 pages, u32 counts) draft: /tmp/claude-501/c/v/m_chunk.rs (fuzzed, also at 100 B chunks).
+D07 B: branch claude/d1-D07 = D02's one-page reader + SIMD. x86 bench/D07-1 (9V74) / D07-2 (9V45),
+60 rounds, median us: a_old959 35.86/23.05, b_simd2881 30.88/20.43, c_d02c 30.77/19.60,
+c_d07a (SIMD parse + SIMD top-3) 27.91/18.01, c_d07b (SIMD parse, scalar top-3) 28.40/18.25,
+c_d07c (scalar parse, SIMD top-3) 30.30/19.15, rd2wr floor 27.37/17.85. c_d07a / a_old959 =
+0.778 / 0.781 (board target 0.754). The SIMD parse is the win here (~2 us), top-3 ~0.3-0.5.
+Layout: ST at 16384 = iov, nio, out[24], ovf, counts [u8; 1008] (8 spare zeros for 16-byte scan
+steps; the slow path traps on n >= 1000 itself), buf 3048 B; hi [u16; 1008] on the next page,
+touched only when a u8 count wraps. Gotcha: an increment closure that captures &mut counts and is
+passed into the SIMD fn put its captures on the shadow stack (an extra page); a capture-free
+closure using &raw mut ST fields fixed it. 3770 B: the 16 inlined wrap checks; size-trimming
+(e.g. one wrap check per block) is a possible follow-up if it ties on time.
