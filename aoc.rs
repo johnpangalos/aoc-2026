@@ -62,10 +62,11 @@ mod imp {
     #[cfg(not(feature = "chunked"))]
     const CAP: usize = 1 << 20;
 
-    // State fills exactly one 4 KiB page: 37 bytes of fields, then `buf`.
-    // There is no 1 MiB static buffer: every page of initial memory costs
-    // at instantiation (~0.9 us each in workerd), so the input lives in
-    // `buf` and runs on past the end of State into memory grown on demand.
+    // State fills exactly one 4 KiB page: 37 bytes of fields, then `buf`
+    // (the chunk buffer for `chunked` solutions). There is no 1 MiB static
+    // buffer: every page of initial memory costs at instantiation (~1 us
+    // each in workerd), so the input goes past the end of the statics, into
+    // memory grown on demand (see input_start).
     const BUF: usize = 4096 - 37;
     const _: () = assert!(core::mem::offset_of!(State, buf) + BUF == 4096);
 
@@ -120,14 +121,15 @@ mod imp {
         }
     }
 
-    // Where the input starts: `buf`, so the small fields and the input's
-    // first bytes share a page, when ST is the last static and the input
-    // can run on past it; otherwise the end of the statics.
+    // Where the input starts: the end of the statics (and the stack, which
+    // sits below them), the first byte no Rust object owns. Everything from
+    // there to the end of memory, including what read_stdin grows, is outside
+    // any Rust allocation, so the pointer is made from the plain address
+    // (exposed provenance, as for any memory Rust didn't allocate) rather
+    // than derived from a static, and the input slice spans no Rust object.
     #[cfg(not(feature = "chunked"))]
     fn input_start() -> *mut u8 {
-        let buf = unsafe { &raw mut ST.buf }.cast::<u8>();
-        let heap = (&raw const __heap_base).cast_mut();
-        if buf.wrapping_add(BUF) == heap { buf } else { heap }
+        core::ptr::with_exposed_provenance_mut((&raw const __heap_base).expose_provenance())
     }
 
     // Fills memory from input_start() with stdin, growing memory as it
@@ -146,8 +148,7 @@ mod imp {
                 unreachable();
             }
             // Room up to the end of memory. Nothing else uses memory from
-            // `start` on: it is either the tail of `buf` or past every
-            // static and the stack.
+            // `start` on: it is past every static and the stack.
             let mut room = memory_size(0) * PAGE - (start as usize + len);
             if room == 0 {
                 // Full: grow by about as much as the input holds so far
