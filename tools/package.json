@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "Build tools for build-wasm.sh (binaryen's wasm-opt). Install with: npm ci --prefix tools",
+  "devDependencies": {
+    "binaryen": "132.0.0"
+  }
+}

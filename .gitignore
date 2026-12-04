@@ -1,3 +1,6 @@
 **/input.txt
 /target/
 /wasm/
+/tools/node_modules/
+/tools/workerd-bench/node_modules/
+/tools/workerd-bench/out/

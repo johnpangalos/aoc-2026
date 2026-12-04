@@ -1,0 +1,187 @@
+// Usage: node tools/fuzz.mjs <day> <part> [N=2000] [seed=1]
+// Differential fuzzing of day_NN/part_P_opt.rs against the reference
+// day_NN/part_P.rs: the day's edge cases plus N seeded random inputs, each
+// run through the reference (native, release), the opt (native, debug, so
+// overflow checks are on) and the opt's wasm under a minimal JS WASI shim
+// (like Cloudflare Workers'). Stops at the first mismatch and saves the input
+// to target/fuzz/repro-dD-pP.txt. Same day, part, N and seed: same inputs.
+// Inputs the reference rejects (it panics) are skipped and counted; so are
+// day 1 inputs with a tie at 3rd place, where the reference's answer depends
+// on FxHashMap iteration order. Inputs stay within the 1 MiB wasm cap.
+import { spawnSync } from "node:child_process";
+import { readFileSync, readdirSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Each wasm instance reserves guard memory; without a GC after each one, node
+// segfaults after a few dozen. Re-run with --expose-gc if it's missing.
+if (!globalThis.gc) {
+  const r = spawnSync(process.execPath, ["--expose-gc", "--no-warnings", ...process.argv.slice(1)], { stdio: "inherit" });
+  process.exit(r.status ?? 1);
+}
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const [D, P] = process.argv.slice(2, 4).map(Number);
+const N = Number(process.argv[4] ?? 2000), seed = Number(process.argv[5] ?? 1);
+if (![1, 2, 3].includes(D) || ![1, 2].includes(P) || !(N >= 0)) {
+  console.error("usage: node tools/fuzz.mjs <day> <part> [N=2000] [seed=1]");
+  process.exit(2);
+}
+const dd = `day_0${D}`, tag = `d${D}-p${P}`, out = join(root, "target/fuzz");
+mkdirSync(out, { recursive: true });
+
+// ---- builds
+function sh(cmd, args, env = {}) {
+  const r = spawnSync(cmd, args, { cwd: root, env: { ...process.env, ...env }, stdio: ["ignore", "ignore", "inherit"] });
+  if (r.status !== 0) { console.error(`build failed: ${cmd} ${args.join(" ")}`); process.exit(2); }
+}
+function native(src, name, release) {
+  const dir = join(out, name);
+  sh("cargo", ["-Zscript", "-Zunstable-options", "build", "--quiet", ...(release ? ["--release"] : []),
+    "--manifest-path", src, "--artifact-dir", dir], { CARGO_TARGET_DIR: join(out, `target-${name}`) });
+  return join(dir, readdirSync(dir).find((f) => !f.endsWith(".d")));
+}
+console.error(`building ${dd} part ${P} (reference, opt native, opt wasm)...`);
+const refBin = native(`${dd}/part_${P}.rs`, `ref-${tag}`, true);
+const optBin = native(`${dd}/part_${P}_opt.rs`, `opt-${tag}`, false);
+sh("./build-wasm.sh", [String(D), String(P), "_opt"]);
+const mod = new WebAssembly.Module(readFileSync(join(root, `wasm/${dd}_part_${P}_opt.wasm`)));
+
+// ---- runners: each returns "ok <stdout>" or a failure status
+function runNative(bin, input) {
+  const r = spawnSync(bin, { input, timeout: 120000, maxBuffer: 1 << 20 });
+  if (r.error) return `ERROR ${r.error.code}`;
+  return r.status === 0 ? `ok ${r.stdout.toString().trim()}` : `exit ${r.status ?? r.signal}`;
+}
+function runWasm(input) {
+  let mem, pos = 0;
+  const outp = [];
+  const v = () => new DataView(mem.buffer);
+  const io = (fn) => (fd, iovs, n, done) => {
+    const d = v(); let t = 0;
+    for (let i = 0; i < n; i++) {
+      const p = d.getUint32(iovs + 8 * i, true), l = d.getUint32(iovs + 8 * i + 4, true);
+      const k = fn(p, l); t += k; if (k < l) break;
+    }
+    d.setUint32(done, t, true); return 0;
+  };
+  const imp = { wasi_snapshot_preview1: {
+    fd_read: io((p, l) => { const c = input.subarray(pos, pos + l); new Uint8Array(mem.buffer, p, c.length).set(c); pos += c.length; return c.length; }),
+    fd_write: io((p, l) => { outp.push(Buffer.from(new Uint8Array(mem.buffer, p, l))); return l; }),
+    proc_exit(c) { throw { exitCode: c }; },
+  } };
+  try {
+    const inst = new WebAssembly.Instance(mod, imp);
+    mem = inst.exports.memory;
+    inst.exports._start();
+    return `ok ${Buffer.concat(outp).toString().trim()}`;
+  } catch (e) {
+    return e?.exitCode !== undefined ? `exit ${e.exitCode}` : `TRAP ${e?.message ?? e}`;
+  } finally { globalThis.gc(); }
+}
+
+// ---- seeded inputs (mulberry32)
+let s = seed >>> 0;
+const rnd = () => { s = (s + 0x6d2b79f5) >>> 0; let t = s; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32; };
+const int = (a, b) => a + Math.floor(rnd() * (b - a + 1));
+const pick = (a) => a[Math.floor(rnd() * a.length)];
+const shuffle = (a) => { for (let i = a.length - 1; i > 0; i--) { const j = int(0, i); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+// Lines joined by "\n" or (15%) "\r\n", with (80%) or without a final one.
+function lines(ls, crlf = rnd() < 0.15, trail = rnd() < 0.8) {
+  const sep = crlf ? "\r\n" : "\n";
+  return ls.join(sep) + (trail && ls.length ? sep : "");
+}
+const grid = (w, h, p) => Array.from({ length: h }, () => Array.from({ length: w }, () => (rnd() < p ? "#" : ".")).join(""));
+
+const gen = {
+  1: {
+    edges() {
+      const nums = shuffle([...Array(900).keys()].map((i) => i + 100));
+      const cnt = new Map(nums.map((n) => [n, 280]));
+      nums.slice(0, 3).forEach((n, i) => cnt.set(n, 1 + i));
+      nums.slice(3, 6).forEach((n, i) => cnt.set(n, 1000 + i));
+      let tot = 0; for (const c of cnt.values()) tot += c;
+      cnt.set(nums[6], cnt.get(nums[6]) + 262144 - tot);
+      const mib = shuffle([...cnt].flatMap(([n, c]) => Array(c).fill(n))).map((n) => `${n}\n`).join("");
+      return [["empty", ""], ["newline only", "\n"], ["one line", "123\n"], ["one line, no newline", "123"],
+        ["one line, CRLF", "123\r\n"], ["two numbers", "123\n456\n456\n"], ["exactly 1 MiB", mib],
+        ["max count", "777\n".repeat(262140) + "100\n101\n101\n102\n"],
+        ["short lines, max count", "1\n".repeat(500000) + "2\n3\n3\n"]];
+    },
+    random() {
+      const kind = pick(["uniq", "uniq", "uniq", "uniq", "uniq", "uniq", "ties", "widths", "lead0"]);
+      const [lo, hi] = kind === "widths" ? pick([[0, 9], [0, 99], [0, 999]]) : [100, 999];
+      const pool = shuffle(Array.from({ length: hi - lo + 1 }, (_, i) => lo + i));
+      const k = Math.min(pool.length, pick([1, 2, 3, 4, 5, 7, 20, 300, 900]));
+      const nums = pool.slice(0, k);
+      let cs;
+      if (kind === "ties") cs = nums.map(() => int(1, 3));
+      else if (k < 50) cs = shuffle(Array.from({ length: 3 * k + 9 }, (_, i) => i + 1)).slice(0, k);
+      else { cs = nums.map(() => int(5, 8)); cs.splice(0, 3, 1, 2, 3); cs.splice(-3, 3, 10, 11, 12); }
+      const ls = shuffle(nums.flatMap((n, i) => Array(cs[i]).fill(n)));
+      return lines(ls.map((n) => (kind === "lead0" ? String(n).padStart(3, "0") : String(n))));
+    },
+  },
+  2: {
+    edges() {
+      const line = (n) => Array.from({ length: n }, () => pick("roygbv")).join("");
+      return [["empty", ""], ["newline only", "\n"], ["one colour", "r"], ["one colour, CRLF", "o\r\n"],
+        ["1 MiB line", line(2 ** 20 - 1) + "\n"], ["1 MiB line, no newline", line(2 ** 20)],
+        ["1 MiB of v", "v".repeat(2 ** 20)]];
+    },
+    random() {
+      const n = pick([0, 1, 2, 3, 5, 10, 100, 1000, int(0, 3000)]);
+      const alpha = shuffle([..."roygbv"]).slice(0, int(1, 6));
+      const ls = [Array.from({ length: n }, () => pick(alpha)).join("")];
+      if (rnd() < 0.3) ls.push(Array.from({ length: 5 }, () => pick("roygbv")).join(""));
+      return lines(ls);
+    },
+  },
+  3: {
+    edges() {
+      return [["empty", ""], ["newline only", "\n"], ["single '#'", "#"], ["1 wide", "#\n".repeat(500)],
+        ["1 tall", "#".repeat(5000) + "\n"], ["1 tall, no newline", "#".repeat(5000)],
+        ["150x150 all '#'", lines(grid(150, 150, 1), false, true)],
+        ["150x150 all '#', CRLF, no final newline", lines(grid(150, 150, 1), true, false)],
+        ["141x141 like the real input", lines(grid(141, 141, 0.075), false, true)],
+        ["~1 MiB sparse grid", lines(grid(1023, 1024, 0.01), false, true)],
+        ["ragged rows", "#.#\n#.#.#\n#.#\n"]];
+    },
+    random() {
+      const w = pick([1, 2, 3, 5, 8, 9, 15, 16, 17, int(1, 70)]), h = pick([1, 2, 3, 5, 8, int(1, 70)]);
+      return lines(grid(w, h, pick([0, 0.05, 0.1, 0.3, 0.5, 0.9, 1])));
+    },
+  },
+}[D];
+
+// Day 1: is the reference's answer decided by hash order (tie at 3rd place)?
+function tieAmbiguous(text) {
+  if (D !== 1) return false;
+  const ls = text.split("\n"); if (ls.at(-1) === "") ls.pop();
+  const cnt = new Map();
+  for (const l of ls) { const n = Number(l.replace(/\r$/, "")); cnt.set(n, (cnt.get(n) ?? 0) + 1); }
+  const cs = [...cnt.values()].sort((a, b) => (P === 1 ? b - a : a - b));
+  return cs.length > 3 && cs[2] === cs[3];
+}
+
+const stats = { pass: 0, refRejects: 0, ties: 0 };
+const cases = gen.edges().map(([name, text]) => [`edge: ${name}`, text]);
+for (let i = 0; i < N; i++) cases.push([`random #${i}`, gen.random()]);
+console.error(`${cases.length} inputs (${cases.length - N} edge, ${N} random, seed ${seed})`);
+for (const [name, text] of cases) {
+  const input = Buffer.from(text);
+  const ref = runNative(refBin, input);
+  if (!ref.startsWith("ok ")) { stats.refRejects++; continue; }
+  const got = { native: runNative(optBin, input), wasm: runWasm(input) };
+  const bad = Object.entries(got).filter(([, r]) => r !== ref);
+  if (!bad.length) { stats.pass++; continue; }
+  if (tieAmbiguous(text)) { stats.ties++; continue; }
+  const repro = join(out, `repro-d${D}-p${P}.txt`);
+  writeFileSync(repro, input);
+  console.log(`MISMATCH on ${name} (${input.length} B), saved to ${repro}`);
+  console.log(`  reference: ${ref}`);
+  for (const [k, r] of bad) console.log(`  opt ${k}: ${r.slice(0, 200)}`);
+  console.log(`  re-check: tools/check.sh ${D} ${P} ${repro}`);
+  process.exit(1);
+}
+console.log(`ok ${dd} part ${P}: ${stats.pass} pass, ${stats.refRejects} rejected by the reference, ${stats.ties} tie-ambiguous (seed ${seed}, N ${N})`);
