@@ -47,8 +47,14 @@ run-my-wasm leaderboard (ranked by exec time, wasm size breaks ties).
 
 ## Performance notes (wasm, under the Workers-like shim)
 
-- Floor: any instance with a memory costs ~60 us before `_start`. Memory size, max pages,
-  exports and imports cost little or nothing. The modules carry no custom sections or data.
+- Initial memory size is the biggest cost in workerd (where the leaderboard runs), not in node:
+  ~1.3 us per 64 KiB page at instantiation (1 page ~11 us, 33 pages ~50 us). So
+  build-wasm.sh gives no_std builds a 16 KiB stack (frontmatter `[package.metadata.wasm]`
+  `stack-size = N` for big frames), and aoc.rs has no static input buffer: the input goes
+  past the statics and grows memory as it arrives. Never add big statics or stack arrays
+  without timing them in `tools/workerd-bench` (T20 grew memory 33 -> 99 pages: +60 us).
+- Always confirm a gain in `tools/workerd-bench` (local workerd), not only in node: workerd
+  runs compute faster, so compute gains shrink there, and memory costs only show there.
 - Pages touched dominate small solutions. The first 4 KiB page written costs ~10 us and each
   further one ~2-3 us, wherever it lands. Zeroed stack arrays touch pages (use
   `[MaybeUninit<T>; N]`; untouched pages are free). Statics past the 1 MiB input buffer
