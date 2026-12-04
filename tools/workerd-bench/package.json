@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "Local workerd for tools/workerd-bench/run.mjs. Install with: npm ci --prefix tools/workerd-bench",
+  "devDependencies": {
+    "workerd": "1.20261202.1"
+  }
+}
