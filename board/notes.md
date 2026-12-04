@@ -58,3 +58,15 @@ Side finding: core::hint::black_box on a slice in main spilled it to the shadow 
 builds ran ~2-6 us slower end-to-end than b_simd2881 with the same code: one more fresh page
 (stack), as D01 predicts. Watch for anything that makes main use the stack (wasm-dis: global.get
 of the stack pointer).
+D03 C: x86 code shape (Cranelift 51 x86-64 AOT, dumped with a throwaway precompile + objdump;
+pass has_ssse3/sse41/avx/avx2 cranelift flags or the cross-compile has baseline SSE2 only and
+lowers i32x4 shuffles to libcalls). b_simd2881's parse lowers sanely: per 16 lines 4 loads,
+xor/pmaxub, pmullw x2 + psrlw + paddw + pxor/pmaddwd/paddd per vector, then vpextrd + `add
+[mem], 1` x16. Waste: u8x16_lt+all_true = 7 ops (psubusb+ptest = 2), constants spilled to the
+stack and re-stored every iteration, epoch check (2 loads) per backedge. Fixing all of these
+(sat check; relaxed i16x8 dot = pmaddubsw+pmaddwd; base folded into the address; 128 B blocks)
+gave nothing measurable: runs bench/D03-1/2/3 (EPYC 7763, Xeon 6975P, EPYC 9V45 100 rounds) all
+within +-0.3 us of b_simd2881. The scatter/I-O dominates, not ALU. Scalar parse costs ~+1.5-3
+us vs SIMD, scalar top-3 ~+1.5 us (agrees with D04). Relaxed SIMD would also need build-wasm.sh
+to pass --enable-relaxed-simd to wasm-opt and the board to accept it: not worth it. SIMD +
+chunked (2 pages, u32 counts) draft: /tmp/claude-501/c/v/m_chunk.rs (fuzzed, also at 100 B chunks).
