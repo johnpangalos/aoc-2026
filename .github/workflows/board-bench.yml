@@ -1,0 +1,75 @@
+name: Board bench
+
+# Times wasm modules on x86-64 Linux with the leaderboard's own runner
+# (Wasmtime 51 AOT, median thread-CPU time of instantiate + _start), the
+# closest stand-in for the board we have: local Apple Silicon timings did not
+# carry over (d1p1: -27% locally, +11% on the board).
+# Runs on a push to any `bench/<name>` branch: commit the modules to compare
+# as bench/candidates/*.wasm and, optionally, bench/config (shell lines
+# INPUT=day_0D/input.txt and ROUNDS=40). Results go to the run summary and the
+# `board-bench` artifact. Nothing is uploaded to the board.
+
+on:
+  push:
+    branches: ["bench/**"]
+
+concurrency:
+  group: board-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: CPU
+        run: lscpu | grep -E 'Model name|^CPU\(s\)|Flags' | cut -c1-200
+
+      # The runner's source as published on the board's benchmark page,
+      # pinned to the hashes reviewed when tools/wasmtime-bench was added.
+      - name: Download the board's runner
+        working-directory: tools/wasmtime-bench
+        run: |
+          base=https://run-my-wasm.jactor.dev/assets
+          curl -sSf -o Cargo.toml "$base/Cargo-CXq-D9Xb.toml"
+          curl -sSf -o Cargo.lock "$base/Cargo-Cn1yeYSU.lock"
+          curl -sSf -o main.rs "$base/main-lMNxErEo.rs"
+          sha256sum -c <<'EOF'
+          d9b7b5da19c99adf8b2fe3ffb3d2d00866352c9e568697691e0f360e56ca07d7  Cargo.toml
+          309b77656a8b417e600098aa4a2c7b22b60ecf95fe4cca68ee6b9032f3cae35a  Cargo.lock
+          6731ec83101f9747c41abff694f80a9f539682bef9335fc0ea53dde8382024b6  main.rs
+          EOF
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            tools/wasmtime-bench/target
+          key: board-runner-${{ hashFiles('tools/wasmtime-bench/Cargo.lock') }}
+
+      - name: Build the runner
+        run: CARGO_TARGET_DIR=tools/wasmtime-bench/target cargo build --locked --release --manifest-path tools/wasmtime-bench/Cargo.toml
+
+      - name: Bench
+        run: |
+          set -eu
+          DIR=bench/candidates INPUT=day_01/input.txt ROUNDS=40
+          if [ -f bench/config ]; then . ./bench/config; fi
+          ls -l "$DIR"/*.wasm
+          {
+            echo "## $DIR on $INPUT, $ROUNDS rounds ($(lscpu | sed -n 's/^Model name: *//p'))"
+            echo
+            sh tools/wasmtime-bench/batch.sh "$INPUT" "$ROUNDS" "$DIR"/*.wasm
+          } | tee result.md
+          cat result.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: board-bench
+          path: result.md
