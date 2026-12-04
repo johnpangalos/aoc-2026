@@ -47,4 +47,24 @@ RUSTFLAGS="${RUSTFLAGS:-} $flags" \
 
 mkdir -p wasm
 cp "$out"/*.wasm "wasm/$name.wasm"
+
+# Post-link pass with binaryen's wasm-opt: ~10% smaller, same speed. Part of
+# the gain is lld's padded 5-byte LEB128 fields, re-encoded compactly. It uses
+# the pinned npm copy (a wasm build, no native binaries) once installed with
+# `npm ci --prefix tools`, so output is reproducible, or else wasm-opt from
+# PATH. Without either, the build still works and the module is just bigger. The enabled features are
+# the ones rustc's wasm32-wasip1 target emits by default, plus SIMD for
+# solutions that opt into simd128.
+wasm_opt=tools/node_modules/.bin/wasm-opt
+[ -x "$wasm_opt" ] || wasm_opt=$(command -v wasm-opt || true)
+if [ -n "$wasm_opt" ]; then
+  features="--enable-bulk-memory --enable-multivalue --enable-mutable-globals
+    --enable-nontrapping-float-to-int --enable-reference-types --enable-sign-ext"
+  if grep -q simd128 "$src"; then features="$features --enable-simd"; fi
+  # shellcheck disable=SC2086 # $features is a list of flags
+  "$wasm_opt" $features -Oz --converge --strip-debug --strip-producers \
+    "wasm/$name.wasm" -o "wasm/$name.wasm"
+else
+  echo "note: wasm-opt not found (npm ci --prefix tools); skipping the post-link pass" >&2
+fi
 ls -l "wasm/$name.wasm"
