@@ -1,0 +1,17 @@
+# Tasks
+
+Baselines on the real input (node WASI, median of 300 runs): total / _start / size.
+d1p1 419 us / 38 us / 1084 B · d1p2 440 / 43 / 1088 · d2p1 434 / 22 / 666 ·
+d2p2 436 / 21 / 772 · d3p1 526 / 100 / 1235
+
+| id | status | task | result |
+|----|--------|------|--------|
+| T01 | claimed session_01Q88F7L83BzqvySc6ybw6nC | Speed up day_01/part_1_opt.rs (only that file). Assigned before the board existed; it pushes to `claude/opt-d1p1`. | |
+| T02 | open | Speed up day_01/part_2_opt.rs (only that file). | |
+| T03 | open | Speed up day_02/part_1_opt.rs (only that file). Already small, so smaller wasm also counts. | |
+| T04 | open | Speed up day_02/part_2_opt.rs (only that file). Already small, so smaller wasm also counts. | |
+| T05 | open | Speed up day_03/part_1_opt.rs (only that file). Slowest _start (100 us), so the most room here. | |
+| T06 | open | Research, no code to merge: what drives the ~400 us instantiate cost (memory pages, data segments, imports, module size)? Measure with variants of one module and write the findings in notes.md, plus follow-up tasks for anything worth trying. | |
+| T07 | open | aoc.rs input()/_start/answer(): cheaper stdin reads (fewer fd_read calls, no needless buffer zeroing), less code. Must keep all five correct; report the effect on each. | |
+| T08 | open | build-wasm.sh flags: opt-level 3 vs s/z, target features (simd128, bulk-memory), linker args such as a smaller stack or initial memory. Report the effect on all five. after: T06 | |
+| T09 | open | Second pass on whichever of d1p1/d1p2/d2p1/d2p2/d3p1 has the slowest _start once T01–T05 are done, using what notes.md has learned. after: T01, T02, T03, T04, T05 | |
