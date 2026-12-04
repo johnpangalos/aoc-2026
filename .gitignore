@@ -5,6 +5,7 @@
 /tools/workerd-bench/out/
 # The board's runner source is downloaded, not kept (tools/wasmtime-bench/README.md).
 /tools/wasmtime-bench/target/
+/tools/wasmtime-bench/target-runner/
 /tools/wasmtime-bench/Cargo.toml
 /tools/wasmtime-bench/Cargo.lock
 /tools/wasmtime-bench/main.rs

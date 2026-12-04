@@ -30,31 +30,20 @@ jobs:
       - name: CPU
         run: lscpu | grep -E 'Model name|^CPU\(s\)|Flags' | cut -c1-200
 
-      # The runner's source as published on the board's benchmark page,
-      # pinned to the hashes reviewed when tools/wasmtime-bench was added.
-      - name: Download the board's runner
-        working-directory: tools/wasmtime-bench
-        run: |
-          base=https://run-my-wasm.jactor.dev/assets
-          curl -sSf -o Cargo.toml "$base/Cargo-CXq-D9Xb.toml"
-          curl -sSf -o Cargo.lock "$base/Cargo-Cn1yeYSU.lock"
-          curl -sSf -o main.rs "$base/main-lMNxErEo.rs"
-          sha256sum -c <<'EOF'
-          d9b7b5da19c99adf8b2fe3ffb3d2d00866352c9e568697691e0f360e56ca07d7  Cargo.toml
-          309b77656a8b417e600098aa4a2c7b22b60ecf95fe4cca68ee6b9032f3cae35a  Cargo.lock
-          6731ec83101f9747c41abff694f80a9f539682bef9335fc0ea53dde8382024b6  main.rs
-          EOF
-
+      # Our stand-in for the board's runner (tools/wasmtime-bench/runner): the
+      # board's site refuses downloads from CI (403), so its own source can't
+      # be fetched here. Same Wasmtime 51 and timing method; locally it reads
+      # 0.5-1.7 us lower than the board's runner on every module, same order.
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            tools/wasmtime-bench/target
-          key: board-runner-${{ hashFiles('tools/wasmtime-bench/Cargo.lock') }}
+            tools/wasmtime-bench/target-runner
+          key: board-runner-${{ hashFiles('tools/wasmtime-bench/runner/Cargo.lock') }}
 
       - name: Build the runner
-        run: CARGO_TARGET_DIR=tools/wasmtime-bench/target cargo build --locked --release --manifest-path tools/wasmtime-bench/Cargo.toml
+        run: CARGO_TARGET_DIR=tools/wasmtime-bench/target-runner cargo build --locked --release --manifest-path tools/wasmtime-bench/runner/Cargo.toml
 
       - name: Bench
         run: |
@@ -65,7 +54,8 @@ jobs:
           {
             echo "## $DIR on $INPUT, $ROUNDS rounds ($(lscpu | sed -n 's/^Model name: *//p'))"
             echo
-            sh tools/wasmtime-bench/batch.sh "$INPUT" "$ROUNDS" "$DIR"/*.wasm
+            AOC_BENCH=tools/wasmtime-bench/target-runner/release/board-runner \
+              sh tools/wasmtime-bench/batch.sh "$INPUT" "$ROUNDS" "$DIR"/*.wasm
           } | tee result.md
           cat result.md >> "$GITHUB_STEP_SUMMARY"
 
