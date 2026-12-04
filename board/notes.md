@@ -81,3 +81,16 @@ touched only when a u8 count wraps. Gotcha: an increment closure that captures &
 passed into the SIMD fn put its captures on the shadow stack (an extra page); a capture-free
 closure using &raw mut ST fields fixed it. 3770 B: the 16 inlined wrap checks; size-trimming
 (e.g. one wrap check per block) is a possible follow-up if it ties on time.
+D05 C: combine = claude/d1-D05 (n_one16), D02's one-page layout + b_simd2881's SIMD, but u16
+counts instead of u8: ST = iov, nio, out[24], since, counts [u16; 1000], buf 2056 B; hi [u32; 1000]
+on the next page. Each chunk of n bytes completes at most n/2 + 1 lines, so before feeding a
+chunk, if since + n/2 + 2 > 65535 the u16 counts are flushed into hi (touched only by a >65000-line
+input). The SIMD scatter then needs no wrap checks at all (offsets 2*(100a+10b+c): i16 weights
+200 / -14356 instead of 400 / -28712; base folded into the store address via ptr::byte_add), at
+the price of 5 reads instead of 4 for the 7972 B input. Result: within ~0.3 us of the rd2wr floor,
+0.2-0.35 us under c_d07a in 3/3 runs (within noise) and 3421 B vs 3770 B: a better starting point
+for D08's size work. Verified: check.sh, fuzz 2000/1, fuzz with a 100-byte buffer (flushes every
+~126 KB, so the big hostiles exercise the flush path), 1 MiB exact (3 numbers > 65535 each,
+shuffled and in runs), > 1 MiB traps, CRLF / mixed widths / no final newline match b_simd2881
+(the hostile files' reference diffs are hash-order ties, same as b). Also: SIMD + chunked with u32
+counts over 2 pages (m_chunk) 41.54 vs n_one16 40.55 in D05-1: the second page costs ~1 us.
