@@ -21,20 +21,30 @@ const ONES: u64 = 0x0101_0101_0101_0101;
 const MAX_HASH: usize = 1 << 16;
 
 // Counts the squares whose top corners are the '#' at offsets `xs` (in
-// order) of one row, `below` rows above the last. The grid is rectangular,
-// so every row is `stride` bytes apart (line plus "\n" or "\r\n"): the
-// corners below a pair (p, q), q - p apart, are q - p rows further down.
-fn row_squares(g: &[u8], xs: &[usize], below: usize, stride: usize) -> usize {
+// order) of one row. The grid is rectangular, so every row is `stride`
+// bytes apart (line plus "\n" or "\r\n"): the corners below a pair
+// (p, q), q - p apart, are q - p rows further down.
+fn row_squares(g: &[u8], xs: &[usize], stride: usize) -> usize {
+    let Some(&last) = xs.last() else { return 0 };
+    // How far down a square may reach: the rows below, counted from the
+    // row's last '#' so that every lookup below is in bounds. In a
+    // rectangular grid that is exactly the rows below; for any other
+    // input the answer may be wrong but nothing reads out of bounds.
+    // last < len: xs holds offsets into g.
+    let below = (g.len() - 1 - last) / stride;
     let mut count = 0;
     for (a, &p) in xs.iter().enumerate() {
+        let lim = p + below;
         for &q in &xs[a + 1..] {
-            if q - p > below {
+            if q > lim {
                 break;
             }
             let down = (q - p) * stride;
-            // Both lookups every time, no branch on the first: the '#'
-            // test is too random to predict.
-            count += (g.get(p + down) == Some(&b'#')) as usize & (g.get(q + down) == Some(&b'#')) as usize;
+            // SAFETY: p < q <= last and q - p <= below, so
+            // p + down < q + down <= last + below * stride <= len - 1.
+            let (x, y) = unsafe { (*g.get_unchecked(p + down), *g.get_unchecked(q + down)) };
+            // Of '.', '#', '\n' and '\r', only '#' & '#' gives '#'.
+            count += (x & y == b'#') as usize;
         }
     }
     count
@@ -94,8 +104,7 @@ fn solve(g: &[u8]) -> usize {
         while e < n && xs[e] < row + stride {
             e += 1;
         }
-        // row <= xs[a] < len.
-        count += row_squares(g, &xs[a..e], (len - 1 - row) / stride, stride);
+        count += row_squares(g, &xs[a..e], stride);
         a = e;
         row += stride;
     }
