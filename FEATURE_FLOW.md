@@ -13,6 +13,19 @@ run-my-wasm leaderboard (ranked by exec time, wasm size breaks ties).
   There is no CI; inputs (`day_NN/input.txt`) are gitignored and live in the main checkout.
 - Targeted: `CARGO_BUILD_BUILD_DIR=$PWD/target/build ./build-wasm.sh D P && node target/scratch/run.mjs wasm/day_0D_part_P.wasm <input>`
 - Run it: `just run -d D -p P` (native), `just wasm -d D -p P` (wasm into `wasm/`).
+- Once per checkout: `npm ci --prefix tools` installs binaryen's wasm-opt (pinned, a wasm
+  build, works offline afterwards). `build-wasm.sh` runs `wasm-opt -Oz` after linking
+  (~10% smaller, same speed); without it the build skips the pass with a note.
+- Opt solutions: `tools/check.sh D P [inputs...]` compares `part_P_opt.rs` with the
+  reference `part_P.rs` on every input (default: the day's examples and input.txt), native,
+  node:wasi and the JS shim, then prints wasm size and a shim timing.
+- Timing: `node --expose-gc tools/wasm-run.mjs --shim wasm/X.wasm input.txt 300` (median
+  total and `_start`). `--shim` is a minimal plain-JS WASI like Cloudflare Workers', where
+  the leaderboard runs; plain node:wasi adds ~100 us per import that Workers doesn't have.
+- A/B: `node --expose-gc tools/ab.mjs before.wasm after.wasm day_0D/input.txt 2000`
+  (interleaved in one process, shim). Noise floor ±2 us (a module against itself): run
+  several rounds and keep a change only if it wins beyond that in every round. Back-to-back
+  wasm-run.mjs runs drift ±15% and can't show gains this small.
 
 ## Conventions
 
@@ -22,6 +35,29 @@ run-my-wasm leaderboard (ranked by exec time, wasm size breaks ties).
   optimised versions go beside it as `day_NN/part_P_opt.rs` (aoc.rs opt-in, unique
   package `name = "day_NN_part_P"`), selected with `--opt` on every just recipe.
 - Never upload or submit to run-my-wasm (or call its API); the user submits.
+- A solution can pick its own opt-level in its frontmatter (`[profile.release]` /
+  `opt-level = "z"`; build-wasm.sh defaults to 3). Measure per solution: z was level and
+  smaller for d2p1/d2p2 but slower for d3p1.
+
+## Performance notes (wasm, under the Workers-like shim)
+
+- Floor: any instance with a memory costs ~60 us before `_start`. Memory size, max pages,
+  exports and imports cost little or nothing. The modules carry no custom sections or data.
+- Pages touched dominate small solutions. The first 4 KiB page written costs ~10 us and each
+  further one ~2-3 us, wherever it lands. Zeroed stack arrays touch pages (use
+  `[MaybeUninit<T>; N]`; untouched pages are free). Statics past the 1 MiB input buffer
+  land on fresh pages. aoc.rs keeps its scratch in front of the input so `_start` touches
+  as few as possible.
+- A data segment pre-faults its page during instantiate: `_start` looks faster but the
+  total doesn't change. Compare totals, never `_start` alone.
+- `_start` runs in V8's baseline compiler (Liftoff), so cost tracks wasm ops executed:
+  fewer ops per iteration (bounds checks, branches) beats clever codegen, and LLVM/binaryen
+  speed passes don't help. Loops near their op floor (d3p1's pair test) gain only ~1 us.
+- Bigger modules haven't paid: SIMD, unrolling and lookup tables gave a few us at best for
+  2x the size (d1p1 SIMD is on hold for the user). Size breaks ties, so prefer small.
+- Under the shim each fd_read costs ~0.5 us. Reading in 4 KiB chunks into one reused page
+  (keeping only what the solve needs) can save pages on larger inputs (T20/T21 on the
+  board branch `claude/opt-board`).
 
 ## Standing criteria
 
