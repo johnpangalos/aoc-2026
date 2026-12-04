@@ -27,11 +27,13 @@ impl Parse {
         loop {
             // Fast path, at a line start: lines of exactly three digits and '\n'.
             if !self.digits {
-                // Sixteen such lines per step on wasm first.
+                // Sixteen such lines per step on wasm; the few lines left
+                // before a chunk's end go through the byte loop below.
                 #[cfg(target_arch = "wasm32")]
                 {
                     rest = &rest[simd::count(rest, inc)..];
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 while let [a @ b'0'..=b'9', b @ b'0'..=b'9', c @ b'0'..=b'9', b'\n', tail @ ..] = rest {
                     inc((*a - b'0') as usize * 100 + (*b - b'0') as usize * 10 + (*c - b'0') as usize);
                     rest = tail;
@@ -127,25 +129,21 @@ mod simd {
         let key = u8x16(48, 48, 48, 10, 48, 48, 48, 10, 48, 48, 48, 10, 48, 48, 48, 10);
         let lim = u8x16(10, 10, 10, 1, 10, 10, 10, 1, 10, 10, 10, 1, 10, 10, 10, 1);
         let mut i = 0;
-        while i + 64 <= input.len() {
-            // SAFETY: i + 64 <= input.len(); v128_load has no alignment need.
-            let load = |k: usize| unsafe { v128_load(input.as_ptr().add(i + 16 * k).cast()) };
-            let e0 = v128_xor(load(0), key);
-            let e1 = v128_xor(load(1), key);
-            let e2 = v128_xor(load(2), key);
-            let e3 = v128_xor(load(3), key);
-            let m = u8x16_max(u8x16_max(e0, e1), u8x16_max(e2, e3));
-            if !u8x16_all_true(u8x16_lt(m, lim)) {
+        while i + 32 <= input.len() {
+            // SAFETY: i + 32 <= input.len(); v128_load has no alignment need.
+            let e0 = v128_xor(unsafe { v128_load(input.as_ptr().add(i).cast()) }, key);
+            let e1 = v128_xor(unsafe { v128_load(input.as_ptr().add(i + 16).cast()) }, key);
+            if !u8x16_all_true(u8x16_lt(u8x16_max(e0, e1), lim)) {
                 break;
             }
-            for e in [e0, e1, e2, e3] {
+            for e in [e0, e1] {
                 let v = numbers(e);
                 inc(u32x4_extract_lane::<0>(v) as usize);
                 inc(u32x4_extract_lane::<1>(v) as usize);
                 inc(u32x4_extract_lane::<2>(v) as usize);
                 inc(u32x4_extract_lane::<3>(v) as usize);
             }
-            i += 64;
+            i += 32;
         }
         i
     }
@@ -181,7 +179,6 @@ mod simd {
     #[target_feature(enable = "simd128")]
     pub fn top3_product(counts: &[u8; 1008]) -> u64 {
         let mut a = [u32x4_splat(0); 3];
-        let mut b = [u32x4_splat(0); 3];
         let mut n = u32x4(0, 1, 2, 3);
         let four = u32x4_splat(4);
         for c in counts.chunks_exact(16) {
@@ -195,12 +192,9 @@ mod simd {
             let k3 = v128_or(u32x4_shl(u32x4_extend_high_u16x8(hi), 10), u32x4_add(n, u32x4_splat(12)));
             n = u32x4_add(n, u32x4_splat(16));
             insert(&mut a, k0);
-            insert(&mut b, k1);
+            insert(&mut a, k1);
             insert(&mut a, k2);
-            insert(&mut b, k3);
-        }
-        for v in b {
-            insert(&mut a, v);
+            insert(&mut a, k3);
         }
         let s = a.map(|v| i32x4_shuffle::<2, 3, 0, 1>(v, v));
         for v in s {
@@ -336,6 +330,19 @@ mod wasi {
         unreachable()
     }
 
+    // Count n's low byte just wrapped: carry into hi. Out of line, so each of
+    // the many inlined increments carries only a test and a call.
+    #[cold]
+    #[inline(never)]
+    fn wrapped(n: usize) {
+        // SAFETY: hi and ovf are only reached here and, after the reads, in
+        // _start; nothing else holds a reference meanwhile.
+        unsafe {
+            (*(&raw mut ST.hi))[n] += 1;
+            ST.ovf = 1;
+        }
+    }
+
     #[unsafe(no_mangle)]
     extern "C" fn _start() {
         let buf = unsafe { &raw mut ST.buf }.cast::<u8>();
@@ -344,14 +351,14 @@ mod wasi {
         // kept on the shadow stack (a fresh page) once it is passed down to
         // the SIMD loop.
         let mut inc = |n: usize| {
-            // SAFETY: counts, hi and ovf are only reached here and, after the
-            // reads, below; each reference lives for one statement.
+            // SAFETY: n < 1000: the SIMD and fast paths build it from three
+            // digits, and Parse::count checks it. counts is only reached here
+            // and, after the reads, below.
             unsafe {
-                let c = &mut (*(&raw mut ST.counts))[n];
-                *c = c.wrapping_add(1);
+                let c = (&raw mut ST.counts).cast::<u8>().add(n);
+                *c = (*c).wrapping_add(1);
                 if *c == 0 {
-                    (*(&raw mut ST.hi))[n] += 1;
-                    ST.ovf = 1;
+                    wrapped(n);
                 }
             }
         };
