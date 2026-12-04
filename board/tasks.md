@@ -8,7 +8,7 @@ d2p2 436 / 21 / 772 · d3p1 526 / 100 / 1235
 
 | id | status | task | result |
 |----|--------|------|--------|
-| T01 | done | Speed up day_01/part_1_opt.rs (only that file). Assigned before the board existed; it pushes to `claude/opt-d1p1`. | not merged (lead): claude/opt-d1p1 is SIMD, _start ~38 -> ~34.5 us under node:wasi, but under --shim total is 2–5 us WORSE in 3/3 A/B rounds (larger module) and size is 1084 -> 2241 B |
+| T01 | done | Speed up day_01/part_1_opt.rs (only that file). Assigned before the board existed; it pushes to `claude/opt-d1p1`. | on hold (lead): claude/opt-d1p1 (4fafc53), SIMD. Interleaved --shim A/B: total -1 to -3 us in 3/4 rounds (+2 us in 1), ~2%; _start -4 to -5 us; size 1084 -> 2241 B. Marginal against doubled size and unknown compile cost on Workers; left to the user |
 | T02 | done | Speed up day_01/part_2_opt.rs (only that file). | claude/opt-T02: interleaved A/B median of 2000: total 397 -> 388 us / _start 33.7 -> 28.5 us (read-only stub 24.4) / 1088 -> 1325 B |
 | T03 | done | Speed up day_02/part_1_opt.rs (only that file). Already small, so smaller wasm also counts. | claude/opt-T03: total 310 -> 309 us (same within noise) / _start 14 -> 20 us (page-fault shift, see notes) / 666 -> 579 B; loop ~30% faster on a 500 KB line |
 | T04 | done | Speed up day_02/part_2_opt.rs (only that file). Already small, so smaller wasm also counts. | claude/opt-T04: total unchanged (in-process A/B 88.4 vs 89.2 us; wasm-run ~350 both) / _start 18 -> 27 us (only the BUF page fault moving out of instantiate, no data segment now; compute is ~1 us) / 772 -> 697 B |
