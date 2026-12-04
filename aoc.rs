@@ -25,6 +25,7 @@
 #[cfg(target_os = "wasi")]
 mod imp {
     use core::arch::wasm32::unreachable;
+    use core::mem::MaybeUninit;
 
     #[repr(C)]
     struct Iovec {
@@ -42,50 +43,109 @@ mod imp {
     // input is "up to 1.00 MiB"). The spare byte detects anything longer,
     // which traps instead of being answered from a truncated read.
     const CAP: usize = 1 << 20;
-    static mut BUF: [u8; CAP + 1] = [0; CAP + 1];
-    static mut LEN: usize = 0;
 
-    // Fills BUF from stdin. Runs once, before `main`, so nothing borrows BUF
-    // while it is written and `input()` only ever hands out shared slices.
-    // Every read is checked at the top of the loop, so LEN ends up <= CAP
-    // even if the runtime reports more bytes than it was asked for.
+    // All of the module's mutable state, in one static so the small fields
+    // sit right before the input: a run touches as few fresh 4 KiB memory
+    // pages as possible (in node the first touch of each costs about a
+    // microsecond), and `_start` needs no stack frame. `iov`/`nio` are only
+    // used by `syscall` and `out` only by `answer`, through raw pointers, one
+    // call at a time, and neither hands out a reference that outlives the call.
+    #[repr(C)]
+    struct State {
+        iov: Iovec,
+        nio: MaybeUninit<usize>,
+        len: usize,
+        // The answer's digits: u64::MAX has 20, plus the newline.
+        out: [MaybeUninit<u8>; 21],
+        buf: [u8; CAP + 1],
+    }
+    static mut ST: State = State {
+        iov: Iovec { buf: core::ptr::null(), len: 0 },
+        nio: MaybeUninit::uninit(),
+        len: 0,
+        out: [MaybeUninit::uninit(); 21],
+        buf: [0; CAP + 1],
+    };
+
+    // Runs one fd_read/fd_write of `len` bytes at `buf` on `fd`; returns how
+    // many bytes it moved. Any error traps.
+    fn syscall(
+        f: unsafe extern "C" fn(u32, *const Iovec, usize, *mut usize) -> u16,
+        fd: u32,
+        buf: *const u8,
+        len: usize,
+    ) -> usize {
+        let iov = unsafe { &raw mut ST.iov };
+        let nio = unsafe { &raw mut ST.nio };
+        // SAFETY: iov and nio are only touched here, single-threaded, through
+        // raw pointers. WASI writes nio on success (errno 0), so it is
+        // initialised when read; an error traps before the read.
+        unsafe {
+            iov.write(Iovec { buf, len });
+            if f(fd, iov, 1, nio.cast()) != 0 {
+                unreachable();
+            }
+            (*nio).assume_init()
+        }
+    }
+
+    // Fills the buffer from stdin. Runs once, before `main`, so nothing
+    // borrows it while it is written and `input()` only ever hands out shared
+    // slices. Every read is checked at the top of the loop, so len ends up
+    // <= CAP even if the runtime reports more bytes than it was asked for.
     fn read_stdin() {
-        let buf = (&raw mut BUF).cast::<u8>();
+        let buf = unsafe { &raw mut ST.buf }.cast::<u8>();
         let mut len = 0;
         loop {
             if len > CAP {
                 unreachable();
             }
-            let iov = Iovec { buf: unsafe { buf.add(len) }, len: CAP + 1 - len };
-            let mut n = 0;
-            if unsafe { fd_read(0, &iov, 1, &mut n) } != 0 {
-                unreachable();
-            }
+            // SAFETY: len <= CAP, so buf + len and the CAP + 1 - len bytes
+            // after it are inside the buffer.
+            let n = syscall(fd_read, 0, unsafe { buf.add(len) }, CAP + 1 - len);
             if n == 0 {
                 break;
             }
             len += n;
         }
-        unsafe { LEN = len };
+        unsafe { ST.len = len };
     }
 
     pub fn input() -> &'static [u8] {
-        // SAFETY: BUF is no longer written once `main` runs, and LEN <= CAP.
-        unsafe { core::slice::from_raw_parts((&raw const BUF).cast::<u8>(), LEN) }
+        // SAFETY: the buffer is no longer written once `main` runs, and
+        // len <= CAP.
+        unsafe { core::slice::from_raw_parts((&raw const ST.buf).cast::<u8>(), ST.len) }
     }
 
-    pub fn write(mut bytes: &[u8]) {
-        while !bytes.is_empty() {
-            let iov = Iovec { buf: bytes.as_ptr(), len: bytes.len() };
-            let mut n = 0;
-            // Writing nothing to a nonempty buffer would loop forever: trap.
-            if unsafe { fd_write(1, &iov, 1, &mut n) } != 0 || n == 0 {
+    pub fn answer(mut n: u64) {
+        // Only the bytes from i on are written and then read.
+        let out = unsafe { &raw mut ST.out }.cast::<u8>();
+        let mut i = 20;
+        // SAFETY: out is only used here, through raw pointers, and i stays
+        // within 0..=20 (at most 20 digits are written below index 20).
+        unsafe {
+            out.add(20).write(b'\n');
+            loop {
+                i -= 1;
+                out.add(i).write(b'0' + (n % 10) as u8);
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        let mut p = unsafe { out.add(i) }.cast_const();
+        let mut left = 21 - i;
+        while left != 0 {
+            let n = syscall(fd_write, 1, p, left);
+            // Writing nothing would loop forever, and a runtime claiming more
+            // than it was given is broken: trap on both.
+            if n == 0 || n > left {
                 unreachable();
             }
-            // A runtime claiming more than it was given is broken: trap
-            // rather than index past the end.
-            let Some(rest) = bytes.get(n..) else { unreachable() };
-            bytes = rest;
+            // SAFETY: n <= left, so p stays within the written digits.
+            p = unsafe { p.add(n) };
+            left -= n;
         }
     }
 
@@ -118,26 +178,9 @@ mod imp {
         })
     }
 
-    pub fn write(bytes: &[u8]) {
-        std::io::stdout().write_all(bytes).unwrap();
+    pub fn answer(n: u64) {
+        writeln!(std::io::stdout(), "{n}").unwrap();
     }
 }
 
-pub use imp::input;
-
-pub fn answer(mut n: u64) {
-    // u64::MAX has 20 digits, plus the newline.
-    let mut out = [0u8; 21];
-    out[20] = b'\n';
-    let mut i = 20;
-    loop {
-        i -= 1;
-        // SAFETY: at most 20 digits are written, so i stays within 0..20.
-        unsafe { *out.get_unchecked_mut(i) = b'0' + (n % 10) as u8 };
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    imp::write(unsafe { out.get_unchecked(i..) });
-}
+pub use imp::{answer, input};
