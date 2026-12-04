@@ -1,0 +1,39 @@
+{
+  "name": "aoc-2026-writeup",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.28.0",
+  "scripts": {
+    "build": "react-router build",
+    "dev": "react-router dev",
+    "preview": "pnpm run build && vite preview",
+    "deploy": "pnpm run build && wrangler deploy",
+    "typecheck": "wrangler types && react-router typegen && tsc",
+    "cf-typegen": "wrangler types"
+  },
+  "dependencies": {
+    "@fontsource/crimson-pro": "^5.3.0",
+    "@fontsource/fira-code": "^5.3.0",
+    "@fontsource/inter": "^5.3.0",
+    "@workers-comp/ui": "^0.2.0",
+    "isbot": "^5.2.5",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router": "^8.5.3"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^1.72.0",
+    "@react-router/dev": "^8.5.3",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.1",
+    "wrangler": "^4.171.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "workerd"
+    ]
+  }
+}
