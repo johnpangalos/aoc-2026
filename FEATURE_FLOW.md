@@ -50,7 +50,8 @@ run-my-wasm leaderboard (ranked by exec time, wasm size breaks ties).
   as few as possible.
 - A data segment pre-faults its page during instantiate: `_start` looks faster but the
   total doesn't change. Compare totals, never `_start` alone.
-- `_start` runs in V8's baseline compiler (Liftoff), so cost tracks wasm ops executed:
+- In node, `_start` runs in V8's baseline compiler (Liftoff; Workers' tiering is unknown,
+  but every merged gain also held under TurboFan), so cost tracks wasm ops executed:
   fewer ops per iteration (bounds checks, branches) beats clever codegen, and LLVM/binaryen
   speed passes don't help. Loops near their op floor (d3p1's pair test) gain only ~1 us.
 - Bigger modules haven't paid: SIMD, unrolling and lookup tables gave a few us at best for
