@@ -1,0 +1,7 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "aoc-2026-writeup",
+  "compatibility_date": "2026-12-01",
+  "main": "./workers/app.ts",
+  "observability": { "enabled": true }
+}
