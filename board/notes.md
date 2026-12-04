@@ -44,3 +44,17 @@ So one page total beats 2-3 pages even at 4-5 reads (extra reads ~0.3 us each, a
 and a scalar one-page build ties b_simd2881 (4 pages). u8 counts wrap into a u16 `hi` array on
 the next page, touched only when a count passes 255 (fuzz + 1 MiB "000\n" + mixed >65535 pass).
 Next: SIMD compute inside the one-page layout (D07).
+D04 A: top-3 on x86, bench/D04-1 + bench/D04-2 (runs 47430915450, 47430926936, both EPYC 7763,
+40 rounds). Throwaway builds of b_simd2881 with the parse or the top-3 looped 101x
+(gen: /tmp/claude-501/hA/gen04.py); per-iteration cost = (101x - 1x)/100, run1/run2:
+- SIMD scan (current) 0.31/0.23 us. Pre-shifted counts (bump += 1024, scan skips the shl)
+  0.31/0.17: within noise, not worth it.
+- scalar min/max-network scan 2.05/2.04 us: 7x the SIMD scan.
+- running top-3 kept during counting (replace n's old key or the 3rd, re-sort): parse goes from
+  1.82/1.81 to 2.86/3.00 us, i.e. +1.1 us, 4x what the scan it removes costs. Dead end.
+- whole SIMD parse of the 7972 B input: 1.8 us. So compute in b_simd2881 is ~2.1 us total;
+  the scan is ~0.3 of it: leave top-3 as is (SIMD scan, 0.3 us) in D05/D07.
+Side finding: core::hint::black_box on a slice in main spilled it to the shadow stack, and those
+builds ran ~2-6 us slower end-to-end than b_simd2881 with the same code: one more fresh page
+(stack), as D01 predicts. Watch for anything that makes main use the stack (wasm-dis: global.get
+of the stack pointer).
