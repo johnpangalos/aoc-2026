@@ -10,7 +10,7 @@ d2p2 436 / 21 / 772 · d3p1 526 / 100 / 1235
 | T02 | claimed session_01Q88F7Kcu12uwi2EhAusNdh | Speed up day_01/part_2_opt.rs (only that file). | |
 | T03 | claimed session_01Q88F7KforuFwS1Uk5dfQsh | Speed up day_02/part_1_opt.rs (only that file). Already small, so smaller wasm also counts. | |
 | T04 | claimed session_01Q88F7HEfj4tmKtsdE95r7h | Speed up day_02/part_2_opt.rs (only that file). Already small, so smaller wasm also counts. | |
-| T05 | open | Speed up day_03/part_1_opt.rs (only that file). Slowest _start (100 us), so the most room here. | |
+| T05 | claimed session_01Q88F7GragDuSCeiBrXWweZ | Speed up day_03/part_1_opt.rs (only that file). Slowest _start (100 us), so the most room here. | |
 | T06 | open | Research, no code to merge: what drives the ~400 us instantiate cost (memory pages, data segments, imports, module size)? Measure with variants of one module and write the findings in notes.md, plus follow-up tasks for anything worth trying. | |
 | T07 | open | aoc.rs input()/_start/answer(): cheaper stdin reads (fewer fd_read calls, no needless buffer zeroing), less code. Must keep all five correct; report the effect on each. | |
 | T08 | open | build-wasm.sh flags: opt-level 3 vs s/z, target features (simd128, bulk-memory), linker args such as a smaller stack or initial memory. Report the effect on all five. after: T06 | |
