@@ -3,41 +3,64 @@
 [package]
 name = "day_01_part_1"
 edition = "2024"
+
+# aoc::for_each_chunk instead of aoc::input (see aoc.rs).
+[features]
+default = ["chunked"]
+chunked = []
 ---
 #![cfg_attr(target_os = "wasi", no_std, no_main)]
 
 #[path = "../aoc.rs"]
 mod aoc;
 
+// One byte of the general parser: digits build n, a line end counts it.
+fn step(b: u8, n: &mut usize, digits: &mut bool, counts: &mut [u32; 1000]) {
+    match b {
+        b'0'..=b'9' => {
+            *n = *n * 10 + (b - b'0') as usize;
+            *digits = true;
+        }
+        // '\n', or the '\r' of a CRLF ending (its '\n' then sees no digits)
+        b'\n' | b'\r' => {
+            if *digits {
+                counts[*n] += 1;
+            }
+            *n = 0;
+            *digits = false;
+        }
+        _ => panic!("not a digit: {b}"),
+    }
+}
+
 // Product of the three most frequent numbers (one 3-digit number per line).
 fn main() {
     let mut counts = [0u32; 1000];
-    let mut rest = aoc::input();
-    // Fast path: lines of exactly three digits and '\n'.
-    while let [a @ b'0'..=b'9', b @ b'0'..=b'9', c @ b'0'..=b'9', b'\n', tail @ ..] = rest {
-        counts[(*a - b'0') as usize * 100 + (*b - b'0') as usize * 10 + (*c - b'0') as usize] += 1;
-        rest = tail;
-    }
-    // Anything else from there on: other widths, CRLF, no final '\n'.
+    // The number so far on the current line, and whether it has any digits
+    // yet. Kept across chunks: a line can straddle a chunk boundary.
     let mut n = 0;
     let mut digits = false;
-    for &b in rest {
-        match b {
-            b'0'..=b'9' => {
-                n = n * 10 + (b - b'0') as usize;
-                digits = true;
+    aoc::for_each_chunk(|chunk| {
+        let mut rest = chunk;
+        // Finish a line the previous chunk ended in the middle of.
+        while let [b, tail @ ..] = rest {
+            if !digits {
+                break;
             }
-            // '\n', or the '\r' of a CRLF ending (its '\n' then sees no digits)
-            b'\n' | b'\r' => {
-                if digits {
-                    counts[n] += 1;
-                }
-                n = 0;
-                digits = false;
-            }
-            _ => panic!("not a digit: {b}"),
+            step(*b, &mut n, &mut digits, &mut counts);
+            rest = tail;
         }
-    }
+        // Fast path, from a line start: lines of exactly three digits and '\n'.
+        while let [a @ b'0'..=b'9', b @ b'0'..=b'9', c @ b'0'..=b'9', b'\n', tail @ ..] = rest {
+            counts[(*a - b'0') as usize * 100 + (*b - b'0') as usize * 10 + (*c - b'0') as usize] += 1;
+            rest = tail;
+        }
+        // Anything else to the chunk's end: other widths, CRLF, a line cut
+        // off by the chunk boundary.
+        for &b in rest {
+            step(b, &mut n, &mut digits, &mut counts);
+        }
+    });
     if digits {
         counts[n] += 1;
     }

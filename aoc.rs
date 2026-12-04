@@ -1,3 +1,5 @@
+// Solutions without the `chunked` feature don't declare it: no warning.
+#![allow(unexpected_cfgs)]
 // Minimal I/O for solutions: `input()` returns all of stdin as bytes,
 // `answer(n)` prints n and a newline.
 //
@@ -14,6 +16,21 @@
 //     mod aoc;
 //
 // and then calls `aoc::input()` / `aoc::answer(n)` from `fn main()`.
+//
+// A solution that can work through its input in pieces can instead declare
+// the `chunked` feature in its frontmatter:
+//
+//     [features]
+//     default = ["chunked"]
+//     chunked = []
+//
+// and call `aoc::for_each_chunk(|chunk| ...)` in place of `input()` (which
+// it then doesn't have). Stdin then goes through one reused buffer that
+// shares a 4 KiB memory page with the rest of this file's state, so the run
+// touches one page for the input whatever its size (each fresh page costs a
+// few microseconds). Chunks split the input at arbitrary points (mid-line
+// included) and may come in any sizes, so a solution must carry state across
+// them. Without the feature, nothing here changes.
 // Under no_std anything that panics (unwrap, indexing out of bounds, ...)
 // traps. build-wasm.sh sees the `no_std` and links without libc's crt1,
 // whose `_start` would otherwise pull in exports and startup code; this
@@ -93,6 +110,7 @@ mod imp {
     // borrows it while it is written and `input()` only ever hands out shared
     // slices. Every read is checked at the top of the loop, so len ends up
     // <= CAP even if the runtime reports more bytes than it was asked for.
+    #[cfg(not(feature = "chunked"))]
     fn read_stdin() {
         let buf = unsafe { &raw mut ST.buf }.cast::<u8>();
         let mut len = 0;
@@ -111,10 +129,41 @@ mod imp {
         unsafe { ST.len = len };
     }
 
+    #[cfg(not(feature = "chunked"))]
     pub fn input() -> &'static [u8] {
         // SAFETY: the buffer is no longer written once `main` runs, and
         // len <= CAP.
         unsafe { core::slice::from_raw_parts((&raw const ST.buf).cast::<u8>(), ST.len) }
+    }
+
+    // Bytes per chunk: the state before `buf` plus one chunk fill exactly
+    // one 4 KiB page, as ST starts on a page boundary (it is the first
+    // static, right after the 1 MiB stack).
+    #[cfg(feature = "chunked")]
+    const CHUNK: usize = 4096 - core::mem::offset_of!(State, buf);
+    // The native for_each_chunk mirrors this size; keep the two in step.
+    #[cfg(feature = "chunked")]
+    const _: () = assert!(CHUNK == super::NATIVE_CHUNK);
+
+    #[cfg(feature = "chunked")]
+    pub fn for_each_chunk(mut f: impl FnMut(&[u8])) {
+        let buf = unsafe { &raw mut ST.buf }.cast::<u8>();
+        loop {
+            let n = syscall(fd_read, 0, buf, CHUNK);
+            if n == 0 {
+                break;
+            }
+            // A runtime claiming more than it was given is broken: trap
+            // rather than hand out bytes past the chunk.
+            if n > CHUNK {
+                unreachable();
+            }
+            // SAFETY: buf[..n] (n <= CHUNK < CAP) was just written by
+            // fd_read, and nothing else refers to it: with this feature there
+            // is no input(), and the slice handed to f can't outlive this
+            // call, so the next fd_read doesn't write under a live borrow.
+            f(unsafe { core::slice::from_raw_parts(buf, n) });
+        }
     }
 
     pub fn answer(mut n: u64) {
@@ -159,6 +208,12 @@ mod imp {
     // it exits with status 0, a trap exits nonzero.
     #[unsafe(no_mangle)]
     extern "C" fn _start() {
+        // With `chunked`, main reads stdin itself through for_each_chunk.
+        // Its first touch of ST's page is then fd_read's iovec store: a write,
+        // which matters. A fresh page that is *read* first is mapped to the
+        // shared zero page, and the write that follows takes a second,
+        // copy-on-write fault (~30 us more under node).
+        #[cfg(not(feature = "chunked"))]
         read_stdin();
         crate::main();
     }
@@ -167,10 +222,10 @@ mod imp {
 #[cfg(not(target_os = "wasi"))]
 mod imp {
     use std::io::{Read, Write};
-    use std::sync::OnceLock;
 
+    #[cfg(not(feature = "chunked"))]
     pub fn input() -> &'static [u8] {
-        static INPUT: OnceLock<Vec<u8>> = OnceLock::new();
+        static INPUT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
         INPUT.get_or_init(|| {
             let mut buf = Vec::new();
             std::io::stdin().read_to_end(&mut buf).unwrap();
@@ -181,6 +236,25 @@ mod imp {
     pub fn answer(n: u64) {
         writeln!(std::io::stdout(), "{n}").unwrap();
     }
+
+    // Same chunk size as on wasm, so native runs split lines across chunks
+    // at the same places.
+    #[cfg(feature = "chunked")]
+    pub fn for_each_chunk(mut f: impl FnMut(&[u8])) {
+        let mut input = Vec::new();
+        std::io::stdin().read_to_end(&mut input).unwrap();
+        for chunk in input.chunks(super::NATIVE_CHUNK) {
+            f(chunk);
+        }
+    }
 }
 
-pub use imp::{answer, input};
+// 4096 minus the size of the wasm State before its buffer (checked there).
+#[cfg(feature = "chunked")]
+const NATIVE_CHUNK: usize = 4096 - 37;
+
+pub use imp::answer;
+#[cfg(feature = "chunked")]
+pub use imp::for_each_chunk;
+#[cfg(not(feature = "chunked"))]
+pub use imp::input;
