@@ -19,6 +19,12 @@ run-my-wasm leaderboard (ranked by exec time, wasm size breaks ties).
 - Opt solutions: `tools/check.sh D P [inputs...]` compares `part_P_opt.rs` with the
   reference `part_P.rs` on every input (default: the day's examples and input.txt), native,
   node:wasi and the JS shim, then prints wasm size and a shim timing.
+- Fuzz an opt: `node tools/fuzz.mjs D P [N=2000] [seed=1]` checks `part_P_opt.rs` against
+  `part_P.rs` on the day's edge cases (empty, no final newline, CRLF, exactly 1 MiB, ...) plus
+  N seeded random inputs: opt native (debug, overflow checks on) and opt wasm under the JS
+  shim. Stops at the first mismatch and saves the input to `target/fuzz/repro-dD-pP.txt`.
+  Skips (and counts) inputs the reference rejects and day 1 ties at 3rd place, where the
+  reference's pick follows hash order. ~2000 inputs take 10-40 s per part.
 - Timing: `node --expose-gc tools/wasm-run.mjs --shim wasm/X.wasm input.txt 300` (median
   total and `_start`). `--shim` is a minimal plain-JS WASI like Cloudflare Workers', where
   the leaderboard runs; plain node:wasi adds ~100 us per import that Workers doesn't have.
