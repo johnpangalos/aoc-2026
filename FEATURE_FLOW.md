@@ -25,13 +25,19 @@ run-my-wasm leaderboard (ranked by exec time, wasm size breaks ties).
   shim. Stops at the first mismatch and saves the input to `target/fuzz/repro-dD-pP.txt`.
   Skips (and counts) inputs the reference rejects and day 1 ties at 3rd place, where the
   reference's pick follows hash order. ~2000 inputs take 10-40 s per part.
+- Board timing (authoritative): `sh tools/wasmtime-bench/ab.sh before.wasm after.wasm
+  day_0D/input.txt [30]` runs the board's own runner (Wasmtime 51 AOT, built locally once:
+  tools/wasmtime-bench/README.md) on both modules alternately. A/A noise ~±0.4 us, but load
+  moves both numbers between runs: run both orders, several times each, and keep a change
+  only if it wins beyond the noise in every run.
 - Timing: `node --expose-gc tools/wasm-run.mjs --shim wasm/X.wasm input.txt 300` (median
-  total and `_start`). `--shim` is a minimal plain-JS WASI like Cloudflare Workers', where
-  the leaderboard runs; plain node:wasi adds ~100 us per import that Workers doesn't have.
-- A/B: `node --expose-gc tools/ab.mjs before.wasm after.wasm day_0D/input.txt 2000`
-  (interleaved in one process, shim). Noise floor ±2 us (a module against itself): run
-  several rounds and keep a change only if it wins beyond that in every round. Back-to-back
-  wasm-run.mjs runs drift ±15% and can't show gains this small.
+  total and `_start`). `--shim` is a minimal plain-JS WASI like Cloudflare Workers' (where
+  the leaderboard used to run); plain node:wasi adds ~100 us per import that Workers doesn't
+  have. Secondary now: the board runs Wasmtime (above).
+- A/B (secondary): `node --expose-gc tools/ab.mjs before.wasm after.wasm day_0D/input.txt
+  2000` (interleaved in one process, shim; noise floor ±2 us) or `tools/workerd-bench`
+  (±1.4 us). Run both orders: workerd-bench has favoured whichever module runs first by
+  4-5 us. Back-to-back wasm-run.mjs runs drift ±15% and can't show gains this small.
 
 ## Conventions
 
@@ -47,7 +53,9 @@ run-my-wasm leaderboard (ranked by exec time, wasm size breaks ties).
 
 ## Performance notes (wasm, under the Workers-like shim)
 
-- Initial memory size is the biggest cost in workerd (where the leaderboard runs), not in node:
+These predate the board's move to Wasmtime (next section); they hold for node and workerd.
+
+- Initial memory size is the biggest cost in workerd (where the leaderboard ran), not in node:
   ~1.3 us per 64 KiB page at instantiation (1 page ~11 us, 33 pages ~50 us). So
   build-wasm.sh gives no_std builds a 16 KiB stack (frontmatter `[package.metadata.wasm]`
   `stack-size = N` for big frames), and aoc.rs has no static input buffer: the input goes
@@ -66,11 +74,48 @@ run-my-wasm leaderboard (ranked by exec time, wasm size breaks ties).
   but every merged gain also held under TurboFan), so cost tracks wasm ops executed:
   fewer ops per iteration (bounds checks, branches) beats clever codegen, and LLVM/binaryen
   speed passes don't help. Loops near their op floor (d3p1's pair test) gain only ~1 us.
-- Bigger modules haven't paid: SIMD, unrolling and lookup tables gave a few us at best for
-  2x the size (d1p1 SIMD is on hold for the user). Size breaks ties, so prefer small.
+- Bigger modules rarely paid under node/workerd: SIMD, unrolling and lookup tables gave a few
+  us at best for 2x the size. SIMD is allowed (the user lifted the d1p1 hold), but it must
+  win on the board's runner (below). Size breaks ties, so prefer small.
 - Under the shim each fd_read costs ~0.5 us. Reading in 4 KiB chunks into one reused page
   (keeping only what the solve needs) can save pages on larger inputs (T20/T21 on the
   board branch `claude/opt-board`).
+
+## Performance notes (the board's runner: Wasmtime 51)
+
+The board no longer runs workerd: it runs its published runner (Wasmtime 51, AOT-compiled
+with Cranelift, fresh instance per sample, stdin a `MemoryInputPipe`) and ranks by the
+median thread-CPU time of instantiate + `_start`, WASI calls included. Time with
+`tools/wasmtime-bench` (Checks). Lessons from d1p1 (local Apple Silicon, base ~19-20 us):
+
+- Most of a small solution is fixed cost: an empty `_start` ~5.5 us, the first WASI call
+  of any kind ~5 us more (wasmtime-wasi's p1 adapter builds its descriptor table lazily),
+  each further call ~0.5-0.8 us. d1p1's read + EOF read + write floor is ~13 us of ~19.
+- A short read doesn't prove EOF on a pipe, so the EOF fd_read stays (~0.6 us).
+- Reading `/input.txt` (path_open + reads) costs ~16 us more than stdin. Don't.
+- Each fresh memory page touched costs ~0.6-1.4 us here (16 KiB pages on macOS; the
+  board's host likely has 4 KiB ones). Keep the touched data together: d1p1 dropped its
+  shadow stack page by keeping all its data in statics and registers.
+- Moving the input up against aoc.rs's state (no 4 KiB chunk buffer between them without
+  `chunked`) saved a page on a 10 KB d1 input, but slowed d3p1 by ~0.8 us (likely: input no
+  longer page-aligned): reverted.
+- A `[T; N]` returned from a `#[target_feature]` function (or passed out of it) goes
+  through the shadow stack, i.e. memory: keep results in registers or inline the consumer.
+- Cranelift loops pay an interrupt (epoch) check per iteration and spill loop-invariant
+  vector constants around it, reloading them every iteration: do more per iteration.
+  d1p1's top-3 scan: 10 vectors per iteration in two independent sets 0.23 us, 2 per
+  iteration 0.7 us, 25 per iteration worse again (spills).
+- d1p1's parse is bound by its ~2000 count increments (load + add + store each, ~0.55 us);
+  the SIMD decode and checks around them cost ~0.45 us and overlap little.
+- Didn't pay for d1p1: 128/256-byte parse blocks (level end to end, +2-3 KiB), u64 lane
+  extraction (LLVM folds it back), storing index vectors and reloading them as scalars
+  (much slower), sub_sat/any_true checks instead of max/all_true (level), the count base
+  in the load offset instead of a vector add (level), constants rebuilt each iteration so
+  nothing spills (slower), separate tables per lane (level), a top-3 prefilter on group
+  maxima (level end to end), a declared memory maximum (level), memory 0 pages + grow
+  (slower). memory.fill of 4 KB is only ~0.05 us.
+- Measure compute in isolation by looping the solve 100x inside a throwaway build (no
+  output inside the loop): the runner's noise is bigger than most compute changes.
 
 ## Standing criteria
 

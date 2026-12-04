@@ -1,4 +1,5 @@
-// Interleaved A/B of two wasm modules under a minimal JS WASI (like Cloudflare Workers).
+// Interleaved A/B of two wasm modules under a minimal JS WASI (like Cloudflare Workers').
+// The board runs Wasmtime: for board timing use tools/wasmtime-bench/ab.sh.
 // Usage: node --expose-gc tools/ab.mjs a.wasm b.wasm input.txt rounds   (prints median total per module)
 import { readFileSync } from "node:fs";
 const [A, B, inp, R] = process.argv.slice(2);
