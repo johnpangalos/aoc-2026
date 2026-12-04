@@ -1,5 +1,5 @@
 {
-  "include": ["**/*", ".react-router/types/**/*", "worker-configuration.d.ts"],
+  "include": ["**/*", ".react-router/types/**/*", "cloudflare.config.ts", ".cloudflare/types"],
   "compilerOptions": {
     "lib": ["DOM", "DOM.Iterable", "ES2022"],
     "types": ["vite/client"],
