@@ -29,8 +29,13 @@ fi
 
 # Leaderboard ranks by exec time, then wasm size: optimise for speed, then
 # trim everything else (no unwinding, one LTO'd codegen unit, no symbols).
+# A solution can pick its own opt-level in its frontmatter
+# (`[profile.release]` / `opt-level = "z"`): for tiny solutions "z" runs as
+# fast under node (which runs `_start` in its baseline compiler) and is
+# smaller, but bigger loops can go the other way, so measure per solution.
+opt=$(sed -n '2,/^---$/s/^opt-level *= *"\{0,1\}\([0-3sz]\)"\{0,1\} *$/\1/p' "$src")
 CARGO_TARGET_DIR=target \
-CARGO_PROFILE_RELEASE_OPT_LEVEL=3 \
+CARGO_PROFILE_RELEASE_OPT_LEVEL=${opt:-3} \
 CARGO_PROFILE_RELEASE_LTO=true \
 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
 CARGO_PROFILE_RELEASE_PANIC=abort \
