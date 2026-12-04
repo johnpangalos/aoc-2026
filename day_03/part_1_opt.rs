@@ -16,8 +16,9 @@ use core::mem::MaybeUninit;
 // '\n' 0x0a, '\r' 0x0d), so `w & w >> 5 & ONES` marks exactly the '#'.
 const ONES: u64 = 0x0101_0101_0101_0101;
 
-// Room for the grid's '#'; a grid with nearly this many or more panics
-// (traps under wasm).
+// Room for '#' offsets at a time. When it fills up, the rows read so far
+// are counted and dropped, so only a single row with nearly this many '#'
+// (a grid over 65000 wide, so at most 16 rows) panics (traps under wasm).
 const MAX_HASH: usize = 1 << 16;
 
 // Counts the squares whose top corners are the '#' at offsets `xs` (in
@@ -59,56 +60,82 @@ unsafe fn written(xs: &[MaybeUninit<usize>], n: usize) -> &[usize] {
     unsafe { &*(&raw const xs[..n] as *const [usize]) }
 }
 
+// Counts the squares of the rows from `*row` on whose '#' are all in `xs`
+// and that end at or before `upto`, then returns how many offsets of xs
+// those rows used. `*row` moves past the rows counted.
+fn rows_upto(g: &[u8], xs: &[usize], stride: usize, row: &mut usize, upto: usize) -> (usize, usize) {
+    let mut count = 0;
+    let mut a = 0;
+    while a < xs.len() && *row + stride <= upto {
+        let mut e = a;
+        while e < xs.len() && xs[e] < *row + stride {
+            e += 1;
+        }
+        count += row_squares(g, &xs[a..e], stride);
+        a = e;
+        *row += stride;
+    }
+    (count, a)
+}
+
 fn solve(g: &[u8]) -> usize {
     let len = g.len();
     let stride = g.iter().position(|&b| b == b'\n').map_or(len + 1, |i| i + 1);
-    // Every '#' offset, in order. Left uninitialised: zeroing it would
-    // touch 256 KiB of fresh wasm memory, and every fresh 4 KiB page costs
-    // about 2 us, more than the whole solve. Only xs[..n] is ever read;
-    // xs[n] and xs[n + 1] may hold junk.
+    // '#' offsets, in order, for the rows not counted yet. Left
+    // uninitialised: zeroing it would touch 256 KiB of fresh wasm memory,
+    // and every fresh 4 KiB page costs about 2 us, more than the whole
+    // solve. Only xs[..n] is ever read; xs[n] and xs[n + 1] may hold junk.
     let mut xs = [const { MaybeUninit::<usize>::uninit() }; MAX_HASH];
     let mut n = 0;
+    let mut count = 0;
+    let mut row = 0;
     // Pass 1: find them, 8 bytes at a time. Unpredictable branches cost
     // more than the work here, so the first two '#' of each 8 bytes are
     // stored unconditionally (n only moves past real ones); only the
     // rare third and later take the loop.
     let mut i = 0;
-    while i < len {
-        let w = match g.get(i..i + 8) {
-            Some(c) => u64::from_le_bytes(c.try_into().unwrap()),
-            // Past the end reads as zero bytes, which are not '#'.
-            None => g[i..].iter().rev().fold(0, |w, &b| w << 8 | b as u64),
-        };
-        let mut found = w & w >> 5 & ONES;
-        xs[n].write(i + (found.trailing_zeros() >> 3) as usize);
-        n += (found != 0) as usize;
-        found &= found.wrapping_sub(1);
-        xs[n].write(i + (found.trailing_zeros() >> 3) as usize);
-        n += (found != 0) as usize;
-        found &= found.wrapping_sub(1);
-        while found != 0 {
+    loop {
+        // Each 8 bytes add at most 8 offsets and write at most 2 past them,
+        // so the scan runs unchecked up to `end` (all of a normal input).
+        let end = len.min(i + (MAX_HASH - 2 - n) / 8 * 8);
+        while i < end {
+            let w = match g.get(i..i + 8) {
+                Some(c) => u64::from_le_bytes(c.try_into().unwrap()),
+                // Past the end reads as zero bytes, which are not '#'.
+                None => g[i..].iter().rev().fold(0, |w, &b| w << 8 | b as u64),
+            };
+            let mut found = w & w >> 5 & ONES;
             xs[n].write(i + (found.trailing_zeros() >> 3) as usize);
-            n += 1;
-            found &= found - 1;
+            n += (found != 0) as usize;
+            found &= found.wrapping_sub(1);
+            xs[n].write(i + (found.trailing_zeros() >> 3) as usize);
+            n += (found != 0) as usize;
+            found &= found.wrapping_sub(1);
+            while found != 0 {
+                xs[n].write(i + (found.trailing_zeros() >> 3) as usize);
+                n += 1;
+                found &= found - 1;
+            }
+            i += 8;
         }
-        i += 8;
-    }
-    // SAFETY: xs[..n] were all written above.
-    let xs = unsafe { written(&xs, n) };
-    // Pass 2: row by row.
-    let mut count = 0;
-    let mut a = 0;
-    let mut row = 0;
-    while a < n {
-        let mut e = a;
-        while e < n && xs[e] < row + stride {
-            e += 1;
+        // Pass 2, row by row: every row at the end, or, if xs is nearly
+        // full, the rows that end before i (all their '#' are in). One call
+        // site, so it inlines.
+        let done = i >= len;
+        if done || n > MAX_HASH - 10 {
+            let upto = if done { usize::MAX } else { i };
+            // SAFETY: xs[..n] were all written above.
+            let (c, used) = rows_upto(g, unsafe { written(&xs, n) }, stride, &mut row, upto);
+            count += c;
+            if done {
+                return count;
+            }
+            // Keep only the offsets of the rows not counted yet.
+            xs.copy_within(used..n, 0);
+            n -= used;
+            assert!(n <= MAX_HASH - 10, "a row has too many '#'");
         }
-        count += row_squares(g, &xs[a..e], stride);
-        a = e;
-        row += stride;
     }
-    count
 }
 
 fn main() {
