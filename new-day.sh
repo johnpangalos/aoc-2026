@@ -21,10 +21,13 @@ fi
 mkdir "$dir"
 touch "$dir/input.txt" "$dir/example.txt"
 for part in 1 2; do
-  cat > "$dir/part_$part.rs" <<'EOF'
+  # A unique package name (part_P_opt.rs files use day_NN_part_P):
+  # same-named scripts would share build outputs.
+  cat > "$dir/part_$part.rs" <<EOF
 #!/usr/bin/env -S cargo -Zscript
 ---cargo
 [package]
+name = "${dir}_part_${part}_ref"
 edition = "2024"
 [dependencies]
 ---

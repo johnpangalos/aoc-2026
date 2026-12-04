@@ -16,7 +16,11 @@ name=$(printf 'day_%02d_part_%d%s' "$1" "$2" "$suffix")
 src=$(printf 'day_%02d/part_%d%s.rs' "$1" "$2" "$suffix")
 
 # The binary is named after the script's package (`part_P` unless the
-# frontmatter sets a name), so collect it from a fresh artifact dir.
+# frontmatter sets a name), so collect it from a fresh artifact dir. Each
+# script also builds in its own target dir: the user's part_P.rs scripts share
+# package names, and in one shared dir cargo would find its fingerprint fresh
+# and hand back another day's same-named binary.
+target="target/${src%.rs}"
 out="target/wasm-artifacts/$name"
 rm -rf "$out"
 
@@ -34,7 +38,7 @@ fi
 # fast under node (which runs `_start` in its baseline compiler) and is
 # smaller, but bigger loops can go the other way, so measure per solution.
 opt=$(sed -n '2,/^---$/s/^opt-level *= *"\{0,1\}\([0-3sz]\)"\{0,1\} *$/\1/p' "$src")
-CARGO_TARGET_DIR=target \
+CARGO_TARGET_DIR="$target" \
 CARGO_PROFILE_RELEASE_OPT_LEVEL=${opt:-3} \
 CARGO_PROFILE_RELEASE_LTO=true \
 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
