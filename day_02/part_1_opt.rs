@@ -3,6 +3,8 @@
 [package]
 name = "day_02_part_1"
 edition = "2024"
+[profile.release]
+opt-level = "z"
 ---
 #![cfg_attr(target_os = "wasi", no_std, no_main)]
 
