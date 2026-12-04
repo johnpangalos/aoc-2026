@@ -68,8 +68,9 @@ fn main() {
     // pair is looked at closely only if a lane holds 1 <= c < t, where t is
     // the count of the current third lowest: numbers only grow, so a later
     // count >= t can never rank below it. Counts stay below 2^31 (that many
-    // lines would take 4 GiB; wasm input is at most 1 MiB), so with each lane's top bit set first, the lane-wise
-    // subtractions below never borrow across lanes.
+    // lines would take 4 GiB; wasm input is at most 1 MiB), so with each
+    // lane's top bit set first, the lane-wise subtractions below never
+    // borrow across lanes.
     const H: u64 = 0x8000_0000_8000_0000;
     const L: u64 = 0x0000_0001_0000_0001;
     let mut t = L * (u32::MAX >> 10) as u64;
