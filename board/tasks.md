@@ -8,7 +8,7 @@ d2p2 436 / 21 / 772 · d3p1 526 / 100 / 1235
 |----|--------|------|--------|
 | T01 | claimed session_01Q88F7L83BzqvySc6ybw6nC | Speed up day_01/part_1_opt.rs (only that file). Assigned before the board existed; it pushes to `claude/opt-d1p1`. | |
 | T02 | claimed session_01Q88F7Kcu12uwi2EhAusNdh | Speed up day_01/part_2_opt.rs (only that file). | |
-| T03 | open | Speed up day_02/part_1_opt.rs (only that file). Already small, so smaller wasm also counts. | |
+| T03 | claimed session_01Q88F7KforuFwS1Uk5dfQsh | Speed up day_02/part_1_opt.rs (only that file). Already small, so smaller wasm also counts. | |
 | T04 | open | Speed up day_02/part_2_opt.rs (only that file). Already small, so smaller wasm also counts. | |
 | T05 | open | Speed up day_03/part_1_opt.rs (only that file). Slowest _start (100 us), so the most room here. | |
 | T06 | open | Research, no code to merge: what drives the ~400 us instantiate cost (memory pages, data segments, imports, module size)? Measure with variants of one module and write the findings in notes.md, plus follow-up tasks for anything worth trying. | |
