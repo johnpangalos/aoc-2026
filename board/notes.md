@@ -18,3 +18,4 @@ Newest last. `<task id> <session_id>: finding`.
   - `wasi.start()` with an empty `_start` costs ~11 us. That's the floor for `_start`.
   - Async `WebAssembly.instantiate` and sync `new WebAssembly.Instance` cost about the same.
   - For T08: initial memory and stack size won't matter for instantiate; only code inside `_start` and the import signatures do.
+- lead: T10 is blocked until the user decides. It isn't just a question of which runtime: mistyped WASI imports make the module invalid WASI that only works because of a quirk in node, and whether that's acceptable on the leaderboard is the user's call. Don't claim it or try the trick in other tasks. T08: following T06, skip the memory and stack flags and test only the codegen flags.
