@@ -7,7 +7,7 @@ d2p2 436 / 21 / 772 · d3p1 526 / 100 / 1235
 | id | status | task | result |
 |----|--------|------|--------|
 | T01 | claimed session_01Q88F7L83BzqvySc6ybw6nC | Speed up day_01/part_1_opt.rs (only that file). Assigned before the board existed; it pushes to `claude/opt-d1p1`. | |
-| T02 | claimed session_01Q88F7Kcu12uwi2EhAusNdh | Speed up day_01/part_2_opt.rs (only that file). | |
+| T02 | done | Speed up day_01/part_2_opt.rs (only that file). | claude/opt-T02: interleaved A/B median of 2000: total 397 -> 388 us / _start 33.7 -> 28.5 us (read-only stub 24.4) / 1088 -> 1325 B |
 | T03 | done | Speed up day_02/part_1_opt.rs (only that file). Already small, so smaller wasm also counts. | claude/opt-T03: total 310 -> 309 us (same within noise) / _start 14 -> 20 us (page-fault shift, see notes) / 666 -> 579 B; loop ~30% faster on a 500 KB line |
 | T04 | done | Speed up day_02/part_2_opt.rs (only that file). Already small, so smaller wasm also counts. | claude/opt-T04: total unchanged (in-process A/B 88.4 vs 89.2 us; wasm-run ~350 both) / _start 18 -> 27 us (only the BUF page fault moving out of instantiate, no data segment now; compute is ~1 us) / 772 -> 697 B |
 | T05 | claimed session_01Q88F7GragDuSCeiBrXWweZ | Speed up day_03/part_1_opt.rs (only that file). Slowest _start (100 us), so the most room here. | |
