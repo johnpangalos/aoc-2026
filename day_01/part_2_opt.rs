@@ -9,16 +9,35 @@ edition = "2024"
 #[path = "../aoc.rs"]
 mod aoc;
 
+// Counts per number, aligned so the scan can read them in pairs.
+#[repr(align(8))]
+struct Counts([u32; 1000]);
+
 // Product of the three least frequent numbers (one 3-digit number per line).
 fn main() {
-    let mut counts = [0u32; 1000];
+    let mut counts = Counts([0; 1000]);
+    let counts = &mut counts.0;
     let mut rest = aoc::input();
-    // Fast path: lines of exactly three digits and '\n'.
-    while let [a @ b'0'..=b'9', b @ b'0'..=b'9', c @ b'0'..=b'9', b'\n', tail @ ..] = rest {
-        counts[(*a - b'0') as usize * 100 + (*b - b'0') as usize * 10 + (*c - b'0') as usize] += 1;
+    // Fast path: lines of exactly three digits and '\n', two at a time.
+    // After the xor, each line's bytes (low first) are 0..=9, 0..=9, 0..=9,
+    // 0 exactly when they were three ASCII digits and '\n'. Adding 6 sets
+    // bit 4 of a 0x0a..=0x0f lane; any other bad lane has a bit in the mask
+    // already, and a carry out of a lane (or of the u64) needs a lane >= 0xfa,
+    // which does.
+    while let [a, b, c, d, e, f, g, h, tail @ ..] = rest {
+        let x = u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h]) ^ 0x0a30_3030_0a30_3030;
+        if (x | x.wrapping_add(0x0006_0606_0006_0606)) & 0xfff0_f0f0_fff0_f0f0 != 0 {
+            break;
+        }
+        for w in [x as u32, (x >> 32) as u32] {
+            let n = (w & 15) * 100 + (w >> 8 & 15) * 10 + (w >> 16 & 15);
+            // SAFETY: each digit is at most 9, so n <= 999.
+            unsafe { *counts.get_unchecked_mut(n as usize) += 1 };
+        }
         rest = tail;
     }
-    // Anything else from there on: other widths, CRLF, no final '\n'.
+    // Anything else from there on: an odd last line, other widths, CRLF,
+    // no final '\n'.
     let mut n = 0;
     let mut digits = false;
     for &b in rest {
@@ -45,15 +64,36 @@ fn main() {
     // Keys pack (count, number) so one compare ranks by count; bottom
     // three kept lowest first. Numbers that never appear are skipped.
     let mut low = [u32::MAX; 3];
-    for (n, &c) in counts.iter().enumerate() {
-        let key = c << 10 | n as u32;
-        if c != 0 && key < low[2] {
-            low[2] = key;
-            if low[2] < low[1] {
-                low.swap(1, 2);
-                if low[1] < low[0] {
-                    low.swap(0, 1);
+    // Counts are read two at a time as one u64 (lane 0 = even number). A
+    // pair is looked at closely only if a lane holds 1 <= c < t, where t is
+    // the count of the current third lowest: numbers only grow, so a later
+    // count >= t can never rank below it. Counts stay below 2^31 (that many
+    // lines would take 4 GiB; wasm input is at most 1 MiB), so with each
+    // lane's top bit set first, the lane-wise subtractions below never
+    // borrow across lanes.
+    const H: u64 = 0x8000_0000_8000_0000;
+    const L: u64 = 0x0000_0001_0000_0001;
+    let mut t = L * (u32::MAX >> 10) as u64;
+    // SAFETY: Counts is 8-byte aligned and 4000 bytes long, so it is
+    // exactly 500 u64s; this shared view is only used while counts is not
+    // written again.
+    let pairs = unsafe { &*(counts.as_ptr() as *const [u64; 500]) };
+    for (i, &x) in pairs.iter().enumerate() {
+        let y = x | H;
+        if (y - L) & !(y - t) & H == 0 {
+            continue;
+        }
+        for (j, c) in [x as u32, (x >> 32) as u32].into_iter().enumerate() {
+            let key = c << 10 | (2 * i + j) as u32;
+            if c != 0 && key < low[2] {
+                low[2] = key;
+                if low[2] < low[1] {
+                    low.swap(1, 2);
+                    if low[1] < low[0] {
+                        low.swap(0, 1);
+                    }
                 }
+                t = L * (low[2] >> 10) as u64;
             }
         }
     }
