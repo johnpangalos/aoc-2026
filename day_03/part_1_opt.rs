@@ -9,64 +9,94 @@ edition = "2024"
 #[path = "../aoc.rs"]
 mod aoc;
 
-const LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
-const HASH: u64 = 0x2323_2323_2323_2323;
+use core::mem::MaybeUninit;
 
-// One bit (the top bit of its byte) per '#' among the up to 8 bytes at
-// g[i..end]. Reads 8 bytes at once while they lie inside the input; only
-// the last few bytes of the input go byte by byte.
-fn hashes(g: &[u8], i: usize, end: usize) -> u64 {
-    let w = match g.get(i..i + 8) {
-        Some(c) => u64::from_le_bytes(c.try_into().unwrap()),
-        None => g[i..].iter().rev().fold(0, |w, &b| w << 8 | b as u64),
-    };
-    // Exact zero-byte test on w ^ '#': no false hits from carries.
-    let x = w ^ HASH;
-    let found = !(((x & LO7) + LO7) | x | LO7);
-    let n = end - i;
-    if n < 8 { found & ((1 << (8 * n)) - 1) } else { found }
+// Bit 0 of every byte. The input holds only '.', '#' and line endings,
+// and of those only '#' (0x23) has both bit 0 and bit 5 set ('.' is 0x2e,
+// '\n' 0x0a, '\r' 0x0d), so `w & w >> 5 & ONES` marks exactly the '#'.
+const ONES: u64 = 0x0101_0101_0101_0101;
+
+// Room for the grid's '#'; a grid with nearly this many or more panics
+// (traps under wasm).
+const MAX_HASH: usize = 1 << 16;
+
+// Counts the squares whose top corners are the '#' at offsets `xs` (in
+// order) of one row, `below` rows above the last. The grid is rectangular,
+// so every row is `stride` bytes apart (line plus "\n" or "\r\n"): the
+// corners below a pair (p, q), q - p apart, are q - p rows further down.
+fn row_squares(g: &[u8], xs: &[usize], below: usize, stride: usize) -> usize {
+    let mut count = 0;
+    for (a, &p) in xs.iter().enumerate() {
+        for &q in &xs[a + 1..] {
+            if q - p > below {
+                break;
+            }
+            let down = (q - p) * stride;
+            // Both lookups every time, no branch on the first: the '#'
+            // test is too random to predict.
+            count += (g.get(p + down) == Some(&b'#')) as usize & (g.get(q + down) == Some(&b'#')) as usize;
+        }
+    }
+    count
 }
 
-// Most '#' one row may hold; a row with more panics (traps under wasm).
-const MAX_ROW: usize = 4096;
+// xs[..n], which the caller has written.
+//
+// SAFETY: the caller must have initialised xs[..n].
+unsafe fn written(xs: &[MaybeUninit<usize>], n: usize) -> &[usize] {
+    // SAFETY: MaybeUninit<usize> has usize's layout, and xs[..n] is
+    // initialised (the caller's promise).
+    unsafe { &*(&raw const xs[..n] as *const [usize]) }
+}
 
-// Counts squares whose four corners are '#'. The grid is rectangular, so
-// every row is `stride` bytes apart (line plus "\n" or "\r\n"): the corners
-// below a pair (p, q) on one row, q - p apart, are q - p rows further down.
 fn solve(g: &[u8]) -> usize {
     let len = g.len();
     let stride = g.iter().position(|&b| b == b'\n').map_or(len + 1, |i| i + 1);
-    let mut xs = [0; MAX_ROW];
+    // Every '#' offset, in order. Left uninitialised: zeroing it would
+    // touch 256 KiB of fresh wasm memory, and every fresh 4 KiB page costs
+    // about 2 us, more than the whole solve. Only xs[..n] is ever read;
+    // xs[n] and xs[n + 1] may hold junk.
+    let mut xs = [const { MaybeUninit::<usize>::uninit() }; MAX_HASH];
+    let mut n = 0;
+    // Pass 1: find them, 8 bytes at a time. Unpredictable branches cost
+    // more than the work here, so the first two '#' of each 8 bytes are
+    // stored unconditionally (n only moves past real ones); only the
+    // rare third and later take the loop.
+    let mut i = 0;
+    while i < len {
+        let w = match g.get(i..i + 8) {
+            Some(c) => u64::from_le_bytes(c.try_into().unwrap()),
+            // Past the end reads as zero bytes, which are not '#'.
+            None => g[i..].iter().rev().fold(0, |w, &b| w << 8 | b as u64),
+        };
+        let mut found = w & w >> 5 & ONES;
+        xs[n].write(i + (found.trailing_zeros() >> 3) as usize);
+        n += (found != 0) as usize;
+        found &= found.wrapping_sub(1);
+        xs[n].write(i + (found.trailing_zeros() >> 3) as usize);
+        n += (found != 0) as usize;
+        found &= found.wrapping_sub(1);
+        while found != 0 {
+            xs[n].write(i + (found.trailing_zeros() >> 3) as usize);
+            n += 1;
+            found &= found - 1;
+        }
+        i += 8;
+    }
+    // SAFETY: xs[..n] were all written above.
+    let xs = unsafe { written(&xs, n) };
+    // Pass 2: row by row.
     let mut count = 0;
+    let mut a = 0;
     let mut row = 0;
-    while row < len {
-        let end = len.min(row + stride);
-        let mut n = 0;
-        let mut i = row;
-        while i < end {
-            let mut found = hashes(g, i, end);
-            while found != 0 {
-                xs[n] = i + (found.trailing_zeros() >> 3) as usize;
-                n += 1;
-                found &= found - 1;
-            }
-            i += 8;
+    while a < n {
+        let mut e = a;
+        while e < n && xs[e] < row + stride {
+            e += 1;
         }
-        // Rows below this one: no square is taller, and it keeps
-        // p + (q - p) * stride below 2 * len.
-        let below = (len - 1 - row) / stride;
-        let xs = &xs[..n];
-        for (a, &p) in xs.iter().enumerate() {
-            for &q in &xs[a + 1..] {
-                if q - p > below {
-                    break;
-                }
-                let down = (q - p) * stride;
-                if g.get(p + down) == Some(&b'#') && g.get(q + down) == Some(&b'#') {
-                    count += 1;
-                }
-            }
-        }
+        // row <= xs[a] < len.
+        count += row_squares(g, &xs[a..e], (len - 1 - row) / stride, stride);
+        a = e;
         row += stride;
     }
     count
