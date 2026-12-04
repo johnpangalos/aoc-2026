@@ -32,3 +32,15 @@ compute. Cut first: fresh pages (~1.7 us each), then compute. Never add a data s
 A chunked reader (input read 4 KiB at a time into the ST page, as aoc.rs's `chunked` feature
 does) costs ~1 extra fd_read (~0.5 us) but drops the 2 input pages: 2 pages total
 (ST+buf, counts) vs 4, worth ~3 us on paper; added as D06.
+D02 B: branch claude/d1-D02, x86 runs bench/D02-1 (EPYC 9V74) and bench/D02-2 (9V45), 60 rounds,
+median us run1/run2: a_old959 36.31/22.35, b_simd2881 30.36/19.34, rd2wr floor 26.95/17.28.
+Scalar candidates (no stack, no data segment, all state in ST at 16384):
+- c_d02a: whole input read after a 1-page ST holding u32 counts (3 pages, 2 reads) 31.94/20.45.
+- c_d02b: chunked, u16 counts, 6152 B buffer over 2 pages (2 pages, 3 reads) 31.64/20.66.
+- c_d02e: chunked, u8 counts, 7152 B buffer over 2 pages (2 pages, 3 reads) 32.94/20.08.
+- c_d02d: chunked, u16 counts, 2060 B buffer, 1 page (5 reads) 30.80/19.84.
+- c_d02c: chunked, u8 counts, 3060 B buffer, 1 page (4 reads) 30.75/18.95  <- shipped on claude/d1-D02.
+So one page total beats 2-3 pages even at 4-5 reads (extra reads ~0.3 us each, as D01 found),
+and a scalar one-page build ties b_simd2881 (4 pages). u8 counts wrap into a u16 `hi` array on
+the next page, touched only when a count passes 255 (fuzz + 1 MiB "000\n" + mixed >65535 pass).
+Next: SIMD compute inside the one-page layout (D07).
