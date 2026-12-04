@@ -18,6 +18,9 @@ run-my-wasm leaderboard (ranked by exec time, wasm size breaks ties).
 
 - New day: `just new` / `new-day.sh` (template + `.zed/settings.json` linkedProjects).
 - Solutions read the puzzle input from stdin and print only the answer.
+- `day_NN/part_P.rs` is the user's own solution; keep it as written. Speed/size
+  optimised versions go beside it as `day_NN/part_P_opt.rs` (aoc.rs opt-in, unique
+  package `name = "day_NN_part_P"`), selected with `--opt` on every just recipe.
 - Never upload or submit to run-my-wasm (or call its API); the user submits.
 
 ## Standing criteria

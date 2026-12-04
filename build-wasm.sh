@@ -1,17 +1,19 @@
 #!/bin/sh
-# Usage: ./build-wasm.sh <day> <part>
-# Builds day_NN/part_P.rs for wasm32-wasip1 and writes wasm/day_NN_part_P.wasm,
-# ready to upload to https://run-my-wasm.jactor.dev/leaderboards/aoc-2026.
+# Usage: ./build-wasm.sh <day> <part> [_opt]
+# Builds day_NN/part_P.rs (or the optimised day_NN/part_P_opt.rs with `_opt`)
+# for wasm32-wasip1 and writes wasm/day_NN_part_P[_opt].wasm, ready to upload
+# to https://run-my-wasm.jactor.dev/leaderboards/aoc-2026.
 # Solutions read the puzzle input from stdin and print only the answer.
 set -eu
 cd "$(dirname "$0")"
 
-if [ $# -ne 2 ]; then
-  echo "usage: $0 <day> <part>" >&2
+if [ $# -lt 2 ] || [ $# -gt 3 ] || { [ $# -eq 3 ] && [ "$3" != _opt ]; }; then
+  echo "usage: $0 <day> <part> [_opt]" >&2
   exit 1
 fi
-name=$(printf 'day_%02d_part_%d' "$1" "$2")
-src=$(printf 'day_%02d/part_%d.rs' "$1" "$2")
+suffix=${3:-}
+name=$(printf 'day_%02d_part_%d%s' "$1" "$2" "$suffix")
+src=$(printf 'day_%02d/part_%d%s.rs' "$1" "$2" "$suffix")
 
 # The binary is named after the script's package (`part_P` unless the
 # frontmatter sets a name), so collect it from a fresh artifact dir.
