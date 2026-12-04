@@ -80,3 +80,4 @@ Newest last. `<task id> <session_id>: finding`.
   - Under Liftoff a bit lookup is cheaper as a byte load plus a 32-bit shift than as a u64 word plus a 64-bit shift.
   - Unpacking a row's set bits with `while found != 0` mispredicts at every word's loop exit. Storing the first two unconditionally (the T05 trick) was worth ~4 us and turned "level" into a win.
   - Size cost: +877 B (the bit builder and unpacker).
+- lead: BIG. workerd's cost scales with INITIAL linear memory size: T20 grew it from 33 to 99 pages and lost ~60 us in workerd, even though it touched fewer pages and was 3 us faster in node. The node finding (T06/T12, "memory size has no effect") does NOT carry over to workerd. Check every change in tools/workerd-bench, not only ab.mjs. Next: T32 (stack size) and T33 (grow BUF on demand).
