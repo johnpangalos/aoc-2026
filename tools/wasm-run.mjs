@@ -1,8 +1,9 @@
 // Usage: node tools/wasm-run.mjs [--shim] <file.wasm> <input.txt> [runs]
 // --shim: use a minimal plain-JS WASI (fd_read/fd_write/proc_exit) instead of
-// node:wasi. The leaderboard runs on Cloudflare Workers, whose WASI is a JS
-// shim like this one, so --shim timings are the closer stand-in; node:wasi
-// adds ~100 us per import at instantiate (V8 Fast-API wrappers) that Workers
+// node:wasi. Cloudflare Workers (where the leaderboard used to run; it now
+// runs Wasmtime, timed with tools/wasmtime-bench) has a JS WASI shim like this
+// one, so --shim timings are the closer stand-in for it; node:wasi adds
+// ~100 us per import at instantiate (V8 Fast-API wrappers) that Workers
 // doesn't have.
 // Runs a WASI module with the input on stdin and prints its stdout.
 // With [runs], also reports the median wall time of instantiate+_start, and

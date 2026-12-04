@@ -29,10 +29,11 @@ rm -rf "$out"
 flags=
 if grep -q '^#!\[.*no_std' "$src"; then
   flags="-C link-self-contained=no"
-  # Shrink the stack from rustc's default 1 MiB. Cloudflare Workers (where
-  # the leaderboard runs) charges ~1.3 us per 64 KiB page of initial memory
-  # (local workerd: 1 page ~11 us, 33 pages ~50 us), and the stack is part of
-  # it. The stack sits below all data (lld --stack-first), so an overflow
+  # Shrink the stack from rustc's default 1 MiB. Initial memory costs at
+  # instantiation (Cloudflare Workers, where the leaderboard used to run:
+  # ~1.3 us per 64 KiB page; local workerd: 1 page ~11 us, 33 pages ~50 us;
+  # the board now runs Wasmtime, see tools/wasmtime-bench), and the stack is
+  # part of it. The stack sits below all data (lld --stack-first), so an overflow
   # traps instead of corrupting anything. 16 KiB fits every solution with
   # small frames; one with a big frame sets its own in its frontmatter:
   #   [package.metadata.wasm]

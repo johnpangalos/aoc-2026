@@ -3,8 +3,9 @@
 # Checks day_NN/part_P_opt.rs against the reference day_NN/part_P.rs on every
 # given input (default: the day's example*.txt and input.txt if present):
 # native opt and wasm opt must both print exactly what the reference prints.
-# Then prints wasm size and median wasm exec time under the JS WASI shim (closest
-# to the Cloudflare Workers leaderboard) on input.txt (or the last input).
+# Then prints wasm size and median wasm exec time under the JS WASI shim (like
+# Cloudflare Workers'; the board itself runs Wasmtime, timed with
+# tools/wasmtime-bench) on input.txt (or the last input).
 set -eu
 cd "$(dirname "$0")/.."
 day=$1; d=$(printf 'day_%02d' "$1"); p=$2
