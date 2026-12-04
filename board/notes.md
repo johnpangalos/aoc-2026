@@ -94,3 +94,16 @@ for D08's size work. Verified: check.sh, fuzz 2000/1, fuzz with a 100-byte buffe
 shuffled and in runs), > 1 MiB traps, CRLF / mixed widths / no final newline match b_simd2881
 (the hostile files' reference diffs are hash-order ties, same as b). Also: SIMD + chunked with u32
 counts over 2 pages (m_chunk) 41.54 vs n_one16 40.55 in D05-1: the second page costs ~1 us.
+D08 B: size. Shipped claude/d1-D08 = C's n_one16 with three trims, 3421 -> 2614 B, same speed
+(bench/D08-3/4, 7763: 40.22/40.57 vs n_one16 40.41/40.55, c_d07a 42.17/41.29):
+- SIMD top-3 over one 8-count vector per iteration instead of 5 unrolled (-574 B; 125 iterations,
+  no measurable cost).
+- the scalar 4-byte `while let` fast path only natively; on wasm the 64-byte blocks cover it and
+  the <16 lines before a chunk end go through the byte loop (-150 B).
+- product(a, b, c) out of line with scalar args (no shadow stack) and a branchless min/max
+  scalar top-3 for the flushed case (-83 B).
+Dead ends: opt-level "s" made main use the shadow stack (global.get of the stack pointer);
+volatile-loaded v128 constants (to stop LLVM repeating 18-byte v128.consts) also spilled to the
+stack and grew the module; c_d07a-based trims with 16- or 32-byte parse blocks (2135/2402 B) were
+~1-2.5 us slower on x86 (bench/D08-1/2): keep 64-byte blocks. Keeping the scalar fast path on wasm
+costs 150 B (2764 B, over 2.7 KiB).
