@@ -107,3 +107,25 @@ volatile-loaded v128 constants (to stop LLVM repeating 18-byte v128.consts) also
 stack and grew the module; c_d07a-based trims with 16- or 32-byte parse blocks (2135/2402 B) were
 ~1-2.5 us slower on x86 (bench/D08-1/2): keep 64-byte blocks. Keeping the scalar fast path on wasm
 costs 150 B (2764 B, over 2.7 KiB).
+G01 G: grader fidelity. Branch claude/d1-G01 adds a Firecracker mode to the Board bench workflow:
+bench/config `MODE=firecracker|bare|both` (default both, one table per mode, compare within a
+table). The microVM: Firecracker v1.18.0, CI guest kernel 6.1.155, 1 vCPU, 6 GiB, no huge pages,
+debian:bookworm-slim rootfs, runner (built in rust:1.99.1-bookworm, like the board's) as uid 65534;
+knobs FC_MEM_MIB, FC_HUGE, FC_BOOT_EXTRA, FC_BALLOON, FC_CPU_MAX, FC_CPU_TEMPLATE
+(tools/wasmtime-bench/README.md has the table). Ratios to a_old959, 40 rounds, b_simd2881 / e3_2614 /
+n_one16 / z_rd2wr:
+- G01-1 (Xeon 8573C): FC 0.66/0.61/0.61/0.50, bare 0.63/0.63/0.57/0.53
+- G01-2 (EPYC 9V45):  FC 0.74/0.70/0.68/0.57, bare 0.82/0.70/0.71/0.71
+- G01-6 (Xeon 6975P): FC 0.67/0.64/0.64/0.50, bare 0.68/0.64/0.63/0.56
+- G01-7 (EPYC 9V74):  FC 0.81/0.67/0.67/0.68, bare 0.78/0.69/0.73/0.68
+- board: 1.11 / 0.68.
+Knobs, FC only: free page reporting at order 0 (G01-3), cgroup cpu.max 1 CPU (G01-4), pti=on
+spectre_v2=on mds=full (G01-5): <= 0.01 change vs the same CPU model. A fresh page costs ~0.6 us in the
+microVM, ~0.7 bare (l09_rd2wr_t8 vs z_rd2wr, G01-6). Fitting the board's 3 points with pages (old 4,
+simd 5, e3 1) needs ~9 us/page and zero compute; nothing here makes pages that expensive. gVisor
+(runsc systrap, bench/G01-6) is ruled out as the board's sandbox: its thread-CPU clock reads 0.00 for
+every sample, the board reports us. Conclusion: e3's 0.68 is predicted by both modes; b_simd's 1.11 by
+neither (closest: slow 9V74 host, 0.81). With one submission per build (maybe on different Cloudflare
+machines) the board's noise is unknown; the b_simd point may be noise. Low confidence that any knob
+"fixes" the grader; use the FC table (quietest, same OS/user as the board), confirm close calls bare.
+Runs take ~5-14 min: bench branches can't share the runner cache, so each builds the runner (~4-10 min).
