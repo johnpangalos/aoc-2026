@@ -1,12 +1,14 @@
 #!/usr/bin/env -S cargo -Zscript
 ---cargo
+cargo-features = ["profile-rustflags"]
 [package]
 name = "day_03_part_2"
 edition = "2024"
 [package.metadata.wasm]
 stack-size = 32768
 [profile.release]
-opt-level = "s"
+opt-level = 3
+rustflags = ["-C", "llvm-args=-disable-lsr"]
 ---
 #![cfg_attr(target_os = "wasi", no_std, no_main)]
 
@@ -31,55 +33,132 @@ use core::mem::MaybeUninit;
 // anti-diagonal. So the grid is kept as bits five times (by rows, by rows
 // read right to left, by columns, by diagonals and by anti-diagonals),
 // and the count for (A, b) or (A, a) is the popcount of the AND of three
-// bit strings, up to 56 bits at a time. Each A walks whichever of a and b
+// bit strings, up to 64 bits at a time. Each A walks whichever of a and b
 // has fewer values: b for A in the left half, a in the right.
+//
+// The grids are laid out for that walk's inner loop (`strips`), which is
+// nearly all of the run time:
+// - A cell's bit in its diagonal is numbered by (x + y) / 2, and in its
+//   anti-diagonal by (y - x + w) / 2. C's number is then the same for
+//   every b (or every a) of one A, as B's and D's are: all the strings of
+//   one A start at the same bit of their rows, columns and diagonals. So
+//   the three shifts never change during a walk.
+// - Every row, column and diagonal takes RUN bytes whatever the grid's
+//   size, and each step of a walk is the next run up in its row and
+//   column grids and the next but one in its diagonal grid (C's diagonal
+//   moves by two): rows are kept bottom row first and b walks down from
+//   its biggest value. So the strings of one walk are at fixed offsets
+//   known at compile time, and `strips` is the same code for both halves.
+// The As are taken a column at a time: down a column the walks are the
+// same number of steps (until the bottom cuts them short), so the
+// branches of `strips` are predictable.
 
 // Bit 0 of every byte. The input holds only '.', '#' and line endings,
 // and of those only '#' (0x23) has both bit 0 and bit 5 set ('.' is 0x2e,
 // '\n' 0x0a, '\r' 0x0d), so `w & w >> 5 & ONES` marks exactly the '#'.
 const ONES: u64 = 0x0101_0101_0101_0101;
 
-// Bytes for the five bit grids. The real 141x141 input needs 24 KiB; up to
-// 152x152 fits. Bigger grids go to `big_squares`. The frontmatter's 32 KiB
-// stack holds it (the default is 16 KiB) and still leaves the real input
-// in the module's one 64 KiB page.
-const CAP: usize = 28672;
+// Bytes per row, column or (anti-)diagonal in the bit grids, and bits.
+const RUN: usize = 28;
+const RUN8: usize = RUN * 8;
 
-// How many bits `bits` returns that mean anything: 64 less up to 7 shifted
-// out, rounded down to whole bytes.
-const CHUNK: usize = 56;
+// Bytes for the five bit grids: 4h + 3w + 1 runs. The real 141x141 input
+// needs 27 KiB; up to 152x152 fits. Bigger grids go to `big_squares`. The
+// frontmatter's 32 KiB stack holds it (the default is 16 KiB) and still
+// leaves the real input in the module's one 64 KiB page.
+const CAP: usize = 1067 * RUN;
 
-// Bits at..at + 56 of the bit string at p (bit i of byte j is bit 8j + i),
-// as the low 56 bits; the bits above them are junk.
+// The 8 bytes at p as a little-endian word.
 //
-// SAFETY: p.add(at / 8)..p.add(at / 8 + 8) must be initialised bytes.
+// SAFETY: p..p.add(8) must be initialised bytes.
 #[inline(always)]
-unsafe fn bits(p: *const u8, at: usize) -> u64 {
+unsafe fn word(p: *const u8) -> u64 {
     // SAFETY: the caller's promise.
-    let w = unsafe { p.add(at >> 3).cast::<u64>().read_unaligned() };
-    u64::from_le(w) >> (at & 7)
+    u64::from_le(unsafe { p.cast::<u64>().read_unaligned() })
 }
 
-// How many t in 0..n (n >= 1) have bit t set in all three of the bit
-// strings starting at bit i of p, bit j of q and bit k of r. It ANDs whole
-// 56-bit chunks, unmasked: for t from n to the end of the last chunk, the
-// caller must make sure one of the three is clear.
+// Step i of a walk: one bit string in each of three grids, the one in grid
+// j starting at bit s[j] (0..8) of the byte p[j] + i * RUN (i * 2 * RUN for
+// the last grid, the diagonals). Returns how many t have bit t set in all
+// three, for t from 0 to where the first of them runs out of its 64 bits.
 //
-// SAFETY: for each string, the 8 bytes from the one holding any of its
-// bits 0..n must be initialised.
+// SAFETY: the 8 bytes at each of the three must be initialised, and in the
+// allocation its p[j] points into.
 #[inline(always)]
-unsafe fn and3(p: *const u8, i: usize, q: *const u8, j: usize, r: *const u8, k: usize, n: usize) -> usize {
+unsafe fn step(p: [*const u8; 3], s: [u32; 3], i: usize) -> usize {
+    // SAFETY: the caller's promise.
+    let all = unsafe { word(p[0].add(i * RUN)) >> s[0] & word(p[1].add(i * RUN)) >> s[1] & word(p[2].add(i * 2 * RUN)) >> s[2] };
+    all.count_ones() as usize
+}
+
+// The sum of `step` over i in 0..n, from p = [p0, p1, p2] and s = [s0, s1,
+// s2] (apart, as arrays would go through memory).
+//
+// Tuned for the board's Wasmtime (Cranelift, x86-64), which lays out the
+// loads in program order but computes everything else only where something
+// with an effect needs it. Without one per step, all the words of a block
+// are loaded first and spilled to the stack. So the running count goes to
+// `sink` (never read) with a volatile write every two steps, which makes
+// Cranelift finish them there, in registers: 10 instructions a step and
+// one for the write. That also needs the steps' offsets folded into the
+// loads, which LLVM's loop strength reduction undoes (it rebuilds the
+// addresses as wrapping adds, and wasm can only fold an add that can't
+// wrap): hence `-disable-lsr` in the frontmatter.
+//
+// SAFETY: `step`'s for every i in 0..n, with two more runs in the
+// allocation after the start of the last string of the diagonals. `sink`
+// must be valid for writes.
+#[inline(never)]
+unsafe fn strips(p0: *const u8, p1: *const u8, p2: *const u8, s0: u32, s1: u32, s2: u32, n: usize, sink: *mut usize) -> usize {
+    let (mut p, s) = ([p0, p1, p2], [s0, s1, s2]);
     let mut count = 0;
-    let mut off = 0;
-    loop {
-        // SAFETY: off < n, so each read starts at a byte holding one of
-        // bits 0..n: the caller's promise covers its 8 bytes.
-        let all = unsafe { bits(p, i + off) & bits(q, j + off) & bits(r, k + off) };
-        count += (all & (1 << CHUNK) - 1).count_ones() as usize;
-        off += CHUNK;
-        if off >= n {
-            break;
-        }
+    // Steps i and i + 1 from p, for each i given.
+    macro_rules! pairs {
+        ($($i:literal)*) => {$(
+            // SAFETY: the caller's promise: these are steps below n.
+            count += unsafe { step(p, s, $i) };
+            // SAFETY: as above.
+            count += unsafe { step(p, s, $i + 1) };
+            // SAFETY: the caller's promise.
+            unsafe { sink.write_volatile(count) };
+        )*};
+    }
+    // The next steps start m steps on.
+    macro_rules! skip {
+        ($m:literal) => {
+            // SAFETY: at most two runs past the last string read, and the
+            // caller's buffer has those.
+            p = unsafe { [p[0].add($m * RUN), p[1].add($m * RUN), p[2].add($m * 2 * RUN)] }
+        };
+    }
+    // 32 steps at a time, then what is left, biggest part first.
+    let mut blocks = n / 32;
+    while blocks != 0 {
+        pairs!(0 2 4 6 8 10 12 14 16 18 20 22 24 26 28 30);
+        skip!(32);
+        blocks -= 1;
+    }
+    if n & 16 != 0 {
+        pairs!(0 2 4 6 8 10 12 14);
+        skip!(16);
+    }
+    if n & 8 != 0 {
+        pairs!(0 2 4 6);
+        skip!(8);
+    }
+    if n & 4 != 0 {
+        pairs!(0 2);
+        skip!(4);
+    }
+    if n & 2 != 0 {
+        pairs!(0);
+        skip!(2);
+    }
+    if n & 1 != 0 {
+        // SAFETY: the caller's promise: the last step.
+        count += unsafe { step(p, s, 0) };
+        // SAFETY: the caller's promise.
+        unsafe { sink.write_volatile(count) };
     }
     count
 }
@@ -107,53 +186,135 @@ fn big_squares(g: &[u8], stride: usize, w: usize, h: usize) -> usize {
 fn solve(g: &[u8]) -> usize {
     let len = g.len();
     // The grid is rectangular: every row is `stride` bytes apart (line plus
-    // "\n" or "\r\n"). A '#' at offset i is at x = i % stride, y = i /
-    // stride, so x <= w and y < h. A '\r' column counts in w but holds no
-    // '#'. For ragged input the answer may be wrong, but every '#' still
-    // lands inside the grids.
+    // "\n" or "\r\n"), so (x, y) is the byte at y * stride + x, with x <=
+    // w and y < h. A '\r' column counts in w but holds no '#'. For ragged
+    // input the answer may be wrong, but every '#' still lands inside the
+    // grids.
     let stride = g.iter().position(|&b| b == b'\n').map_or(len + 1, |i| i + 1);
     let w = stride - 1;
     let h = len.div_ceil(stride);
     if w < 2 || h < 2 {
         return 0;
     }
-    // (x, y), x in 0..=w, is bit y * rb8 + x of rows, y * rb8 + w - x of
-    // rrows, x * cb8 + y of cols, (x + h - 1 - y) * db8 + y of diags and
-    // (x + y) * db8 + y of antis: each row, column or (anti-)diagonal is
-    // its own run of rb, cb or db bytes, and the grids follow each other in
-    // buf. Each run of rows, rrows, diags and antis ends in at least 64 zero
-    // bits (rb8 >= w + 65, db8 >= h + 65). So a walk past the grid's right
-    // or left edge (rows, rrows; column w is the line ending, never '#') or
-    // its bottom (diags, antis) reads zeros there to the end of and3's
-    // chunk, and an 8-byte read from any bit of a grid cell stays in buf.
-    let (rb, cb, db) = (w / 8 + 9, h / 8 + 1, h / 8 + 9);
-    let (rb8, cb8, db8) = (rb * 8, cb * 8, db * 8);
-    let rrows_at = h * rb;
-    let cols_at = 2 * h * rb;
-    let diags_at = cols_at + (w + 1) * cb;
-    let antis_at = diags_at + (w + h) * db;
-    let size = antis_at + (w + h) * db;
-    // The diagonal grids alone take 2 * (w + h) * db >= 18 * (w + h) bytes,
-    // so no grid with w + h > CAP / 16 fits. That test comes first: on a
-    // tall or wide input the products above can overflow a 32-bit usize
-    // (wasm), and then size means nothing.
-    if w + h > CAP / 16 || size > CAP {
+    // (x, y), x in 0..=w, is bit x of run h - 1 - y of rows, bit w - x of
+    // run y of rrows, bit y of run x of cols, bit (x + y) / 2 of run x +
+    // h - 1 - y of diags and bit (y - x + w) / 2 of run x + y of antis. The
+    // grids follow each other in buf: h, h, w + 1, w + h and w + h runs.
+    //
+    // With w <= RUN8 - 65 and h <= RUN8 all those bits are inside their
+    // runs ((w + h) / 2 <= RUN8 - 65 too: w + h is at most 306 when the
+    // grids fit CAP), and each run of rows, rrows, diags and antis ends in
+    // at least 64 zero bits. So an 8-byte read from the byte of any grid
+    // cell's bit stays in buf, and where a walk has left the grid, the
+    // bits it reads are zero in at least one of its three grids:
+    // - past the right or left edge: in rows and rrows (column w is the
+    //   line ending, never '#');
+    // - past the bottom: in diags and antis, where a cell below the grid
+    //   has a bit of its own, never set.
+    let size = (4 * h + 3 * w + 1) * RUN;
+    if w > RUN8 - 65 || h > RUN8 || size > CAP {
         return big_squares(g, stride, w, h);
     }
     // Only buf[..size] is used, and it is zeroed first: the rest stays
-    // untouched (no fresh stack pages).
-    let mut buf = [const { MaybeUninit::<u8>::uninit() }; CAP];
-    let rows = buf.as_mut_ptr().cast::<u8>();
+    // untouched (no fresh stack pages). The two runs more than CAP are for
+    // `strips`, which may point (not read) that far past its last string.
+    let mut buf = [const { MaybeUninit::<u8>::uninit() }; CAP + 2 * RUN];
     // SAFETY: size <= CAP, so all of it is inside buf, and every offset
-    // here is below size.
-    let (rrows, cols, diags, antis) = unsafe {
+    // here is below size; `fill` gets the zeroed grids it asks for.
+    let (rows, rrows, cols, diags, antis) = unsafe {
+        let rows = buf.as_mut_ptr().cast::<u8>();
         rows.write_bytes(0, size);
-        (rows.add(rrows_at), rows.add(cols_at), rows.add(diags_at), rows.add(antis_at))
+        fill(g, stride, h, rows);
+        let rows = rows.cast_const();
+        let cols = rows.add(2 * h * RUN);
+        let diags = cols.add((w + 1) * RUN);
+        (rows, rows.add(h * RUN), cols, diags, diags.add((w + h) * RUN))
     };
 
-    // Set the '#' bits, 8 bytes of input at a time.
-    let mut i = 0;
-    while i < len {
+    // Each A = (x, y) with x <= w - 2 and y <= h - 2 (any other has no
+    // room for a square), a column at a time.
+    let mut sink = 0;
+    let mut count = 0;
+    for x in 0..w - 1 {
+        // Three strings per step of the walk, t the place in them. On the
+        // left the steps are b in 0..=x, with a = t + 1: B = (x + a, y + b)
+        // along row y + b, D = (x - b, y + a) down column x - b, C = (x - b
+        // + a, y + b + a) down diagonal x - y - 2b. On the right they are a
+        // in 1..=w - 1 - x, with b = t: B = (x + a, y + b) down column x +
+        // a, D = (x - b, y + a) left along row y + a, C = (x + a - b, y + a
+        // + b) down anti-diagonal x + y + 2a. Either way a step's string is
+        // as long as a and b <= x, a <= w - 1 - x and a + b <= room let it
+        // be, so not past `long`.
+        let left = 2 * x + 2 <= w;
+        let (steps, long) = if left { (x + 1, w - 1 - x) } else { (w - 1 - x, x + 1) };
+        let mut base = 0;
+        while base < h - 1 {
+            // SAFETY: base <= h - 2, so the read starts inside column x's
+            // run and ends in buf (diags come after cols). Keep y <= h - 2
+            // only.
+            let mut ys = unsafe { word(cols.add(x * RUN + base / 8)) } & !0 >> (64 - (h - 1 - base).min(56));
+            while ys != 0 {
+                let y = base + ys.trailing_zeros() as usize;
+                ys &= ys - 1;
+                // a + b <= room.
+                let room = h - 1 - y;
+                // The grids of the rows, columns and diagonals walked, and
+                // place 0's bit in each run.
+                let (grids, bit) = if left {
+                    ([rows, cols, diags], [x + 1, y + 1, (x + y) / 2 + 1])
+                } else {
+                    ([rrows, cols, antis], [w - x, y, (y + w - x) / 2])
+                };
+                // Places k.., for the steps whose strings are longer than
+                // k: as many places as the three shifts leave of 64 bits.
+                let mut k = 0;
+                while k < long && k < room {
+                    let n = steps.min(room - k);
+                    // The runs of the first step taken: on the left the
+                    // biggest b, n - 1 (rows are kept bottom first), on the
+                    // right a = 1.
+                    let run = if left { [room + 1 - n, x + 1 - n, x + room + 2 - 2 * n] } else { [y + 1, x + 1, x + y + 2] };
+                    let at = [bit[0] + k, bit[1] + k, bit[2] + k];
+                    let shift = at.map(|at| at as u32 & 7);
+                    // SAFETY: for these n steps, place k is a grid cell in
+                    // all three strings: bit at[j] of run run[j] of grid j
+                    // for the first, and of the next run (the next but one
+                    // for the diagonals) for each further step. So the 8
+                    // bytes `strips` reads at each are in buf. Past a
+                    // string's end the walk has left the grid (a > w - 1 -
+                    // x or b > x: right or left edge; a + b > room:
+                    // bottom), so one of the three reads zeros (above).
+                    count += unsafe {
+                        let p = [0, 1, 2].map(|j| grids[j].add(run[j] * RUN + at[j] / 8));
+                        strips(p[0], p[1], p[2], shift[0], shift[1], shift[2], n, &raw mut sink)
+                    };
+                    k += 64 - shift[0].max(shift[1]).max(shift[2]) as usize;
+                }
+            }
+            base += 56;
+        }
+    }
+    count
+}
+
+// Sets the bit of every '#' of g in the five grids (see `solve` for g, the
+// grids and their bits).
+//
+// SAFETY: `rows` must point to the grids of a grid `stride - 1` wide and h
+// high, all zero, with g.len() <= h * stride.
+#[inline(never)]
+unsafe fn fill(g: &[u8], stride: usize, h: usize, rows: *mut u8) {
+    let w = stride - 1;
+    // SAFETY: the grids are h, h, w + 1, w + h and w + h runs.
+    let (rrows, cols, diags, antis) = unsafe {
+        let cols = rows.add(2 * h * RUN);
+        let diags = cols.add((w + 1) * RUN);
+        (rows.add(h * RUN), cols, diags, diags.add((w + h) * RUN))
+    };
+    // 8 bytes of input at a time. The '#' at offset p is at x = p - row,
+    // where `row` is the offset row y starts at; the offsets come in order.
+    let (mut i, mut y, mut row) = (0, 0, 0);
+    while i < g.len() {
         let v = match g.get(i..i + 8) {
             Some(c) => u64::from_le_bytes(c.try_into().unwrap()),
             // Past the end reads as zero bytes, which are not '#'.
@@ -162,78 +323,25 @@ fn solve(g: &[u8]) -> usize {
         let mut found = v & v >> 5 & ONES;
         while found != 0 {
             let p = i + (found.trailing_zeros() >> 3) as usize;
-            let (x, y) = (p % stride, p / stride);
-            // SAFETY: p < len, so y < h and x <= w: each bit is in its
-            // grid's run for that row, column or (anti-)diagonal (both
-            // diagonal numbers are at most w + h - 1), inside buf[..size].
-            unsafe {
-                *rows.add((y * rb8 + x) >> 3) |= 1 << (x & 7);
-                *rrows.add((y * rb8 + w - x) >> 3) |= 1 << ((w - x) & 7);
-                *cols.add((x * cb8 + y) >> 3) |= 1 << (y & 7);
-                *diags.add(((x + h - 1 - y) * db8 + y) >> 3) |= 1 << (y & 7);
-                *antis.add(((x + y) * db8 + y) >> 3) |= 1 << (y & 7);
+            while p - row >= stride {
+                row += stride;
+                y += 1;
             }
+            let x = p - row;
+            let set = |grid: *mut u8, run: usize, bit: usize| {
+                // SAFETY: p < g.len(), so y < h and x <= w: each run is one
+                // of its grid's and the bit is in it (the caller's promise).
+                unsafe { *grid.add(run * RUN + bit / 8) |= 1 << (bit & 7) }
+            };
+            set(rows, h - 1 - y, x);
+            set(rrows, y, w - x);
+            set(cols, x, y);
+            set(diags, x + h - 1 - y, (x + y) / 2);
+            set(antis, x + y, (y + w - x) / 2);
             found &= found - 1;
         }
         i += 8;
     }
-
-    // Each A = (x, y) with x <= w - 2 and y <= h - 2 (any other has no
-    // room for a square).
-    let mut count = 0;
-    for y in 0..h - 1 {
-        let mut base = 0;
-        while base < w - 1 {
-            // SAFETY: base <= w - 2, so the read starts inside row y and
-            // ends by byte (y + 1) * rb + 7 < size. Keep x <= w - 2 only.
-            let mut xs = unsafe { bits(rows, y * rb8 + base) } & !0 >> (64 - (w - 1 - base).min(CHUNK));
-            while xs != 0 {
-                let x = base + xs.trailing_zeros() as usize;
-                xs &= xs - 1;
-                // SAFETY (both arms): and3 asks for the bits of a = 1..=n
-                // (or b = 0..n), and for each the three corners are in the
-                // grid, as a + b <= h - 1 - y, b <= x and a <= w - 1 - x.
-                // So each 8-byte read starts at a grid cell's bit and stays
-                // in buf (above). Past n, the walk leaves the grid through
-                // the edge whose bound made n: B's row (right) or C's
-                // diagonal (bottom) for b, D's row (left) or C's
-                // anti-diagonal (bottom) for a, which read as zeros.
-                if 2 * x + 2 <= w {
-                    // At most x + 1 values of b, at least as many of a.
-                    let (mut at_b, mut at_d) = (y * rb8 + x + 1, x * cb8 + y + 1);
-                    let mut at_c = (x + h - 1 - y) * db8 + y + 1;
-                    for b in 0..=x.min(h - 2 - y) {
-                        // B = (x + a, r) along row r, D = (x - b, y + a)
-                        // down column x - b, C = (x - b + a, r + a) down
-                        // diagonal x - y - 2b + h - 1; n >= 1 as r <= h - 2.
-                        let r = y + b;
-                        let n = (h - 1 - r).min(w - 1 - x);
-                        count += unsafe { and3(rows, at_b, cols, at_d, diags, at_c, n) };
-                        at_b += rb8;
-                        at_d = at_d.wrapping_sub(cb8);
-                        at_c = at_c.wrapping_sub(2 * db8 - 1);
-                    }
-                } else {
-                    // At most w - 1 - x values of a, fewer than of b.
-                    let (mut at_b, mut at_d) = (x * cb8 + y, y * rb8 + w - x);
-                    let mut at_c = (x + y) * db8 + y;
-                    for a in 1..=(w - 1 - x).min(h - 1 - y) {
-                        // B = (x + a, y + b) down column x + a, D = (x - b,
-                        // s) left along row s, C = (x + a - b, s + b) down
-                        // anti-diagonal x + y + 2a; b in 0..=x.min(h - 1 - s).
-                        let s = y + a;
-                        let n = x.min(h - 1 - s) + 1;
-                        at_b += cb8;
-                        at_d += rb8;
-                        at_c += 2 * db8 + 1;
-                        count += unsafe { and3(cols, at_b, rrows, at_d, antis, at_c, n) };
-                    }
-                }
-            }
-            base += CHUNK;
-        }
-    }
-    count
 }
 
 fn main() {
