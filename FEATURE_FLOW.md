@@ -30,6 +30,11 @@ run-my-wasm leaderboard (ranked by exec time, wasm size breaks ties).
   tools/wasmtime-bench/README.md) on both modules alternately. A/A noise ~±0.4 us, but load
   moves both numbers between runs: run both orders, several times each, and keep a change
   only if it wins beyond the noise in every run.
+- x86 grader: push `bench/<name>` with `bench/candidates/*.wasm` (+ `bench/config`:
+  `INPUT=`, `ROUNDS=`, `MODE=firecracker|bare|both`); `.github/workflows/board-bench.yml`
+  times them in a 1-vCPU Firecracker microVM (bookworm-slim, like the board's container)
+  and/or bare on the runner. Firecracker is the quieter table; neither reproduces every
+  board point (calibration in tools/wasmtime-bench/README.md).
 - Timing: `node --expose-gc tools/wasm-run.mjs --shim wasm/X.wasm input.txt 300` (median
   total and `_start`). `--shim` is a minimal plain-JS WASI like Cloudflare Workers' (where
   the leaderboard used to run); plain node:wasi adds ~100 us per import that Workers doesn't
@@ -116,6 +121,24 @@ median thread-CPU time of instantiate + `_start`, WASI calls included. Time with
   (slower). memory.fill of 4 KB is only ~0.05 us.
 - Measure compute in isolation by looping the solve 100x inside a throwaway build (no
   output inside the loop): the runner's noise is bigger than most compute changes.
+
+**Local Mac timings did not predict the board** (d1p1 SIMD: 0.73x locally, 1.11x on the
+board), so time on x86 Linux: push a `bench/<name>` branch with `bench/candidates/*.wasm`
+and the `Board bench` workflow times them round-robin with our runner stand-in
+(`tools/wasmtime-bench/runner`; the board's site refuses CI downloads). Compare only within
+one run (hosts vary 2x), and always include the old build and a read+read+write floor
+module. x86 costs (D01 on the `claude/d1-board` team board, EPYC, 40 rounds):
+
+- fd_write of the answer ~10 us and having a memory ~3 us, both fixed; the first fd_read of
+  an 8 KB input with its 2 fresh pages ~5.5 us; each further (or EOF) read ~0-0.5 us.
+- Each fresh 4 KiB page written ~1.5-2 us; memory.grow(1) ~3-4 us even if untouched; any
+  data segment ~7-9 us; reading `/input.txt` ~+25 us. Initial memory 1 vs 17 pages, read
+  buffer size and iovec count: no effect.
+- So pages beat compute: d1p1 reads stdin through a ~2 KiB buffer in the same 4 KiB page
+  as its iovec, answer digits and u16 counts (4 reads, 1 page) and sits at the I/O floor.
+  Smaller blocks (16/32 B) or a scalar parse cost 1-2.5 us; opt-level s used the shadow
+  stack; a closure capturing references, passed into a `#[target_feature]` fn, or
+  `black_box` in main, spills to the shadow stack (a fresh page, 2-6 us).
 
 ## Standing criteria
 

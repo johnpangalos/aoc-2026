@@ -3,8 +3,8 @@ name: Board bench
 # Times wasm modules on x86-64 Linux with a stand-in for the leaderboard's
 # runner (Wasmtime 51 AOT, median thread-CPU time of instantiate + _start).
 # Local Apple Silicon timings did not carry over (d1p1: -27% locally, +11% on
-# the board), and bare x86 CI under-weights fresh pages, so there are two
-# modes (tools/wasmtime-bench/README.md):
+# the board), so there are two modes, both x86-64 (calibration against the
+# board and its limits: tools/wasmtime-bench/README.md):
 #   firecracker  inside a 1-vCPU Firecracker microVM with a debian:bookworm-slim
 #                rootfs, like the board's Cloudflare Container
 #   bare         straight on the GitHub runner
@@ -48,7 +48,8 @@ jobs:
           DIR=bench/candidates INPUT=day_01/input.txt ROUNDS=40 MODE=both
           if [ -f bench/config ]; then . ./bench/config; fi
           case "$MODE" in firecracker|bare|both) ;; *) echo "MODE must be firecracker, bare or both" >&2; exit 1 ;; esac
-          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          [ "$MODE" = both ] && MODE=firecracker,bare
+          echo "mode=,$MODE," >> "$GITHUB_OUTPUT"
           lscpu | grep -E 'Model name|^CPU\(s\)|Flags' | cut -c1-200
           ls -l "$DIR"/*.wasm
 
@@ -77,7 +78,7 @@ jobs:
           ls -l tools/wasmtime-bench/target-runner/release/board-runner
 
       - name: Bench (bare)
-        if: steps.config.outputs.mode != 'firecracker'
+        if: contains(steps.config.outputs.mode, ',bare,')
         run: |
           set -eu
           DIR=bench/candidates INPUT=day_01/input.txt ROUNDS=40
@@ -91,7 +92,7 @@ jobs:
           } | tee -a result.md
 
       - name: Firecracker and guest kernel
-        if: steps.config.outputs.mode != 'bare'
+        if: contains(steps.config.outputs.mode, ',firecracker,')
         run: |
           set -eu
           # GitHub's x86 runners expose KVM once /dev/kvm is opened up.
@@ -110,7 +111,7 @@ jobs:
           docker pull -q "$DEBIAN_IMAGE"
 
       - name: Bench (firecracker)
-        if: steps.config.outputs.mode != 'bare'
+        if: contains(steps.config.outputs.mode, ',firecracker,')
         run: |
           set -eu
           DIR=bench/candidates INPUT=day_01/input.txt ROUNDS=40
