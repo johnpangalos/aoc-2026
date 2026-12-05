@@ -1,4 +1,4 @@
 INPUT=day_01/input.txt
 ROUNDS=40
 MODE=firecracker
-FC_CPU_MAX="100000 100000"
+FC_BOOT_EXTRA="pti=on spectre_v2=on mds=full,nosmt"
