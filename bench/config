@@ -1,3 +1,5 @@
 INPUT=day_01/input.txt
 ROUNDS=40
-MODE=both
+MODE=firecracker
+FC_BALLOON=fpr
+FC_BOOT_EXTRA="page_reporting.page_reporting_order=0"
