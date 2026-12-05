@@ -30,6 +30,11 @@ run-my-wasm leaderboard (ranked by exec time, wasm size breaks ties).
   tools/wasmtime-bench/README.md) on both modules alternately. A/A noise ~±0.4 us, but load
   moves both numbers between runs: run both orders, several times each, and keep a change
   only if it wins beyond the noise in every run.
+- x86 grader: push `bench/<name>` with `bench/candidates/*.wasm` (+ `bench/config`:
+  `INPUT=`, `ROUNDS=`, `MODE=firecracker|bare|both`); `.github/workflows/board-bench.yml`
+  times them in a 1-vCPU Firecracker microVM (bookworm-slim, like the board's container)
+  and/or bare on the runner. Firecracker is the quieter table; neither reproduces every
+  board point (calibration in tools/wasmtime-bench/README.md).
 - Timing: `node --expose-gc tools/wasm-run.mjs --shim wasm/X.wasm input.txt 300` (median
   total and `_start`). `--shim` is a minimal plain-JS WASI like Cloudflare Workers' (where
   the leaderboard used to run); plain node:wasi adds ~100 us per import that Workers doesn't
