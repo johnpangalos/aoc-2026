@@ -1,2 +1,3 @@
 INPUT=day_01/input.txt
-ROUNDS=80
+ROUNDS=40
+MODE=both
