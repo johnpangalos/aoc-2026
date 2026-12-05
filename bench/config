@@ -1,0 +1,3 @@
+INPUT=day_03/input.txt
+ROUNDS=40
+MODE=firecracker
