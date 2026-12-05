@@ -14,6 +14,7 @@
 #   FC_BOOT_EXTRA="mitigations=off ..." (appended to the guest's kernel command line)
 #   FC_BALLOON=none|fpr|fph (a 0 MiB balloon with free page reporting / hinting)
 #   FC_CPU_MAX="100000 100000" (cgroup v2 cpu.max around the bench in the guest)
+#   FC_CPU_TEMPLATE=C3|T2|T2S|T2CL (Intel hosts) or T2A (AMD): a static CPUID template
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 if [ $# -lt 3 ]; then
@@ -24,7 +25,9 @@ in=$1; rounds=$2; shift 2
 : "${FC:?}" "${KERNEL:?}" "${RUNNER:?}" "${IMAGE:?}"
 vcpus=${FC_VCPUS:-1}; mem=${FC_MEM_MIB:-6144}; huge=${FC_HUGE:-None}
 balloon=${FC_BALLOON:-none}; extra=${FC_BOOT_EXTRA:-}; cpumax=${FC_CPU_MAX:-}
+tmpl=${FC_CPU_TEMPLATE:-None}
 case "$vcpus$mem$rounds" in *[!0-9]*) echo "FC_VCPUS, FC_MEM_MIB, rounds: numbers" >&2; exit 1 ;; esac
+case "$tmpl" in None|C3|T2|T2S|T2CL|T2A) ;; *) echo "FC_CPU_TEMPLATE: C3|T2|T2S|T2CL|T2A" >&2; exit 1 ;; esac
 case "$huge" in None|Transparent|2M) ;; *) echo "FC_HUGE: None|Transparent|2M" >&2; exit 1 ;; esac
 case "$extra$cpumax" in *[!A-Za-z0-9=_.,\ -]*) echo "FC_BOOT_EXTRA/FC_CPU_MAX: odd characters" >&2; exit 1 ;; esac
 
@@ -58,10 +61,10 @@ cat > "$work/vm.json" <<EOF
     "boot_args": "console=ttyS0 reboot=k panic=1 pci=off rw quiet loglevel=3 init=/g01/init $extra"
   },
   "drives": [{"drive_id": "root", "path_on_host": "$work/rootfs.ext4", "is_root_device": true, "is_read_only": false}],
-  "machine-config": {"vcpu_count": $vcpus, "mem_size_mib": $mem, "smt": false, "huge_pages": "$huge"}$bal
+  "machine-config": {"vcpu_count": $vcpus, "mem_size_mib": $mem, "smt": false, "huge_pages": "$huge", "cpu_template": "$tmpl"}$bal
 }
 EOF
-echo "vm: $vcpus vCPU, $mem MiB, huge_pages $huge, balloon $balloon, cpu.max '${cpumax}', boot extra '${extra}'" >&2
+echo "vm: $vcpus vCPU, $mem MiB, huge_pages $huge, balloon $balloon, cpu template $tmpl, cpu.max '${cpumax}', boot extra '${extra}'" >&2
 timeout 60m "$FC" --no-api --config-file "$work/vm.json" < /dev/null > "$work/console.log" 2>&1 || true
 tr -d '\r' < "$work/console.log" > "$work/console.txt"
 grep '^G01-INFO' "$work/console.txt" >&2 || true

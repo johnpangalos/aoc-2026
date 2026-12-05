@@ -14,7 +14,8 @@ mount -t tmpfs -o mode=1777 tmp /tmp
 echo "G01-INFO kernel $(uname -r), $(nproc) vCPU, $(awk '/MemTotal/ {print $2}' /proc/meminfo) kB," \
   "THP $(cat /sys/kernel/mm/transparent_hugepage/enabled)"
 echo "G01-INFO cmdline: $(cat /proc/cmdline)"
-echo "G01-INFO cpu: $(sed -n 's/^model name[^:]*: //p' /proc/cpuinfo | head -1)"
+echo "G01-INFO cpu: $(sed -n 's/^model name[^:]*: //p' /proc/cpuinfo | head -1);" \
+  "$(grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -xE 'ssse3|sse4_1|sse4_2|avx|avx2|avx512f|bmi2|lzcnt|popcnt' | tr '\n' ' ')"
 echo "G01-INFO mitigations: meltdown=$(cat /sys/devices/system/cpu/vulnerabilities/meltdown)," \
   "spectre_v2=$(cat /sys/devices/system/cpu/vulnerabilities/spectre_v2 | cut -c1-60)"
 
