@@ -1,4 +1,4 @@
 INPUT=day_01/input.txt
 ROUNDS=40
-MODE=firecracker
-FC_BOOT_EXTRA="pti=on spectre_v2=on mds=full,nosmt"
+MODE="bare firecracker gvisor"
+GV_PLATFORM=systrap
