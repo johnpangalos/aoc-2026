@@ -1,0 +1,141 @@
+name: Board bench
+
+# Times wasm modules on x86-64 Linux with a stand-in for the leaderboard's
+# runner (Wasmtime 51 AOT, median thread-CPU time of instantiate + _start).
+# Local Apple Silicon timings did not carry over (d1p1: -27% locally, +11% on
+# the board), so there are two modes, both x86-64 (calibration against the
+# board and its limits: tools/wasmtime-bench/README.md):
+#   firecracker  inside a 1-vCPU Firecracker microVM with a debian:bookworm-slim
+#                rootfs, like the board's Cloudflare Container
+#   bare         straight on the GitHub runner
+# Runs on a push to any `bench/<name>` branch: commit the modules to compare
+# as bench/candidates/*.wasm and, optionally, bench/config (shell lines:
+# INPUT=day_0D/input.txt, ROUNDS=40, MODE=firecracker|bare|both, and the FC_*
+# knobs in tools/wasmtime-bench/firecracker/run.sh). Results go to the run
+# summary and the `board-bench` artifact. Nothing is uploaded to the board.
+
+on:
+  push:
+    branches: ["bench/**"]
+
+concurrency:
+  group: board-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Pinned: the board's runner image is built FROM these two (its Containerfile).
+  RUST_IMAGE: docker.io/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c
+  DEBIAN_IMAGE: docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+  FC_VERSION: v1.18.0
+  FC_SHA256: 1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd
+  KERNEL_URL: https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155
+  KERNEL_SHA256: e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Config
+        id: config
+        run: |
+          set -eu
+          DIR=bench/candidates INPUT=day_01/input.txt ROUNDS=40 MODE=both
+          if [ -f bench/config ]; then . ./bench/config; fi
+          case "$MODE" in firecracker|bare|both) ;; *) echo "MODE must be firecracker, bare or both" >&2; exit 1 ;; esac
+          [ "$MODE" = both ] && MODE=firecracker,bare
+          echo "mode=,$MODE," >> "$GITHUB_OUTPUT"
+          lscpu | grep -E 'Model name|^CPU\(s\)|Flags' | cut -c1-200
+          ls -l "$DIR"/*.wasm
+
+      # Our stand-in for the board's runner (tools/wasmtime-bench/runner): the
+      # board's site refuses downloads from CI (403), so its own source can't
+      # be fetched here. Same Wasmtime 51 and timing method. Built in the same
+      # rust:1.99.1-bookworm image as the board's, so it runs in the bookworm
+      # guest; both modes use this one binary.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo-docker
+            tools/wasmtime-bench/target-runner
+          key: board-runner-${{ env.RUST_IMAGE }}-${{ hashFiles('tools/wasmtime-bench/runner/Cargo.lock', 'tools/wasmtime-bench/runner/src/**') }}
+
+      - name: Build the runner
+        run: |
+          set -eu
+          mkdir -p ~/.cargo-docker tools/wasmtime-bench/target-runner
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e CARGO_HOME=/cargo-home -e CARGO_TARGET_DIR=/target \
+            -v "$HOME/.cargo-docker:/cargo-home" \
+            -v "$PWD/tools/wasmtime-bench/target-runner:/target" \
+            -v "$PWD/tools/wasmtime-bench/runner:/src:ro" -w /src \
+            "$RUST_IMAGE" cargo build --locked --release
+          ls -l tools/wasmtime-bench/target-runner/release/board-runner
+
+      - name: Bench (bare)
+        if: contains(steps.config.outputs.mode, ',bare,')
+        run: |
+          set -eu
+          DIR=bench/candidates INPUT=day_01/input.txt ROUNDS=40
+          if [ -f bench/config ]; then . ./bench/config; fi
+          {
+            echo "## bare: $DIR on $INPUT, $ROUNDS rounds ($(lscpu | sed -n 's/^Model name: *//p'))"
+            echo
+            AOC_BENCH=tools/wasmtime-bench/target-runner/release/board-runner \
+              sh tools/wasmtime-bench/batch.sh "$INPUT" "$ROUNDS" "$DIR"/*.wasm
+            echo
+          } | tee -a result.md
+
+      - name: Firecracker and guest kernel
+        if: contains(steps.config.outputs.mode, ',firecracker,')
+        run: |
+          set -eu
+          # GitHub's x86 runners expose KVM once /dev/kvm is opened up.
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+          mkdir -p "$RUNNER_TEMP/fc"
+          cd "$RUNNER_TEMP/fc"
+          curl -fsSLo fc.tgz "https://github.com/firecracker-microvm/firecracker/releases/download/$FC_VERSION/firecracker-$FC_VERSION-x86_64.tgz"
+          curl -fsSLo vmlinux "$KERNEL_URL"
+          printf '%s  fc.tgz\n%s  vmlinux\n' "$FC_SHA256" "$KERNEL_SHA256" | sha256sum -c -
+          tar -xzf fc.tgz
+          mv "release-$FC_VERSION-x86_64/firecracker-$FC_VERSION-x86_64" firecracker
+          ./firecracker --version
+          docker pull -q "$DEBIAN_IMAGE"
+
+      - name: Bench (firecracker)
+        if: contains(steps.config.outputs.mode, ',firecracker,')
+        run: |
+          set -eu
+          DIR=bench/candidates INPUT=day_01/input.txt ROUNDS=40
+          if [ -f bench/config ]; then set -a; . ./bench/config; set +a; fi
+          export FC="$RUNNER_TEMP/fc/firecracker" KERNEL="$RUNNER_TEMP/fc/vmlinux" IMAGE="$DEBIAN_IMAGE" \
+            RUNNER="$PWD/tools/wasmtime-bench/target-runner/release/board-runner"
+          sh tools/wasmtime-bench/firecracker/run.sh "$INPUT" "$ROUNDS" "$DIR"/*.wasm > fc-table.md 2> fc-info.txt || { cat fc-info.txt; exit 1; }
+          cat fc-info.txt
+          {
+            echo "## firecracker: $DIR on $INPUT, $ROUNDS rounds ($(lscpu | sed -n 's/^Model name: *//p'))"
+            echo
+            sed 's/^/    /' fc-info.txt
+            echo
+            cat fc-table.md
+            echo
+          } | tee -a result.md
+
+      - name: Summary
+        if: always()
+        run: '[ -f result.md ] && cat result.md >> "$GITHUB_STEP_SUMMARY" || true'
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: board-bench
+          path: result.md
+          if-no-files-found: ignore
