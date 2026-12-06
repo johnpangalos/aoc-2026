@@ -21,9 +21,8 @@ pnpm deploy      # cf deploy: build and deploy (run `pnpm exec cf auth login` fi
 
 `cf dev` and `cf build` regenerate the Worker types in `.cloudflare/types`.
 
-CI (`.github/workflows/site.yml`) builds once with `cf build` on every PR and
-push, and on pushes to `main` deploys that output with
-`cf deploy --prebuilt --mode production`. It needs the `CLOUDFLARE_API_TOKEN`
-and `CLOUDFLARE_ACCOUNT_ID` repository secrets.
+Cloudflare Workers Builds deploys it from the Git connection on the
+`aoc-2026-writeup` Worker: root directory `site`, no build command, deploy
+command `pnpm exec cf deploy` (preview command `pnpm exec cf previews deploy`).
 
 The numbers live in `app/data.ts`.
