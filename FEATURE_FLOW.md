@@ -130,6 +130,17 @@ median thread-CPU time of instantiate + `_start`, WASI calls included. Time with
 - Compacting in place with wide stores (d4p2 strips newlines into the read buffer): a
   store can overwrite bytes behind the read point, so read them before, or carry what is
   needed (the '\r' flag) instead of re-reading.
+- Macs have 16 KiB pages, so two adjacent 4 KiB pages (aoc.rs's state at 16384 and the
+  input right after it) time as one locally and as two on the board: count 4 KiB pages
+  from the wat's addresses, don't trust the local number (d2p2 looked level with d2p1 here
+  and scored 4 us worse there).
+- A scan with no scalar tail (d2): read into a buffer with spare room, store a '\n' after
+  the bytes read, run whole 16-byte blocks until one holds a terminator, then mask that
+  block's lanes with `splat(ctz(bitmask)) > [0..16]`. 64 bytes per iteration ran the d2
+  scans in ~60% of the time of 32 (60-80 ns for 1 KB); validating bytes in the same pass
+  (xor against a second table lookup) was free.
+- Cranelift 0.138 turns division by a constant into a multiply and `i8x16.shuffle` of
+  adjacent lanes into one palignr on x86: neither needs working around.
 
 **Local Mac timings did not predict the board** (d1p1 SIMD: 0.73x locally, 1.11x on the
 board), so time on x86 Linux: push a `bench/<name>` branch with `bench/candidates/*.wasm`
