@@ -128,36 +128,44 @@ mod wasi {
     // The board caps input at 1 MiB; anything longer traps.
     const CAP: usize = 1 << 20;
 
-    // Bytes per read: the rest of State's first 4 KiB page.
-    const BUF: usize = 4096 - 40 - 2000;
+    // Bytes per read: the rest of State's first 4 KiB page, a whole number
+    // of 64-byte blocks.
+    const BUF: usize = 4096 - 24 - 1000;
+    const _: () = assert!(BUF % 64 == 0);
 
     // All mutable state in one static whose first 4 KiB page is all a normal
-    // run touches (see claude/d1-D02: a fresh page costs about as much as an
-    // extra fd_read on x86 Wasmtime). ST is the only static, right after the
-    // 16 KiB stack, so it starts on a page boundary.
-    #[repr(C)]
+    // run touches (see claude/d1-D02: a fresh page costs more than an extra
+    // fd_read on x86 Wasmtime). Each fd_read costs too (0.3-0.5 us), so the
+    // counts are bytes: that leaves 3 KiB of the page for the read buffer,
+    // and an 8 KB input takes 3 reads and the EOF read (u16 counts left
+    // 2 KiB: 4 reads). ST is the only static, right after the 16 KiB stack,
+    // so it starts on a page boundary.
+    #[repr(C, align(4096))]
     struct State {
+        // The counts mod 256, and 4 spare bytes for `bump`. (First, so they
+        // start at a multiple of 4096: Cranelift's AArch64 code adds that
+        // address in one instruction.)
+        counts: [u8; 1004],
+        // What the 1000 counts add up to: the lines counted, less 256 per
+        // wrap.
+        sum: u32,
+        // Set once a count has wrapped (see `inc`).
+        wrapped: u32,
         iov: Iovec,
         nio: usize,
-        // The answer's digits: u64::MAX has 20, plus the newline.
-        out: [u8; 24],
-        // Lines counted since the counts were last flushed into `hi`.
-        since: u32,
-        // The counts since the last flush: u16 so counts and buf fit in one
-        // page; flushed before they could wrap.
-        counts: [u16; 1000],
+        // The read buffer; the answer's digits go here too, once it's done.
         buf: [u8; BUF],
-        // Flushed counts, on the next page: touched only by a flush, which
-        // only an input of more than ~65000 lines needs.
+        // 256 for each time a count wrapped, on the next page: touched only
+        // by an input with some number on 256 lines or more.
         hi: [u32; 1000],
     }
     const _: () = assert!(core::mem::offset_of!(State, hi) == 4096);
     static mut ST: State = State {
+        counts: [0; 1004],
+        sum: 0,
+        wrapped: 0,
         iov: Iovec { buf: core::ptr::null(), len: 0 },
         nio: 0,
-        out: [0; 24],
-        since: 0,
-        counts: [0; 1000],
         buf: [0; BUF],
         hi: [0; 1000],
     };
@@ -184,8 +192,10 @@ mod wasi {
     }
 
     fn answer(mut n: u64) {
-        // SAFETY: out is only used here, through raw pointers, i in 0..=20.
-        let out = unsafe { &raw mut ST.out }.cast::<u8>();
+        // The read buffer is free by now: u64::MAX has 20 digits, plus the
+        // newline.
+        // SAFETY: nothing else refers to buf any more; i stays in 0..=20.
+        let out = unsafe { &raw mut ST.buf }.cast::<u8>();
         let mut i = 20;
         unsafe {
             out.add(20).write(b'\n');
@@ -216,10 +226,28 @@ mod wasi {
         unreachable()
     }
 
+    // Counts one line with number k, noting a wrap of its byte in `hi`.
+    fn inc(k: usize) {
+        assert!(k < 1000);
+        // SAFETY: k < 1000; counts, hi and wrapped are only reached through
+        // raw pointers, single-threaded, one access at a time.
+        unsafe {
+            let c = (&raw mut ST.counts).cast::<u8>().add(k);
+            let v = (*c).wrapping_add(1);
+            *c = v;
+            ST.sum += 1;
+            if v == 0 {
+                ST.sum -= 256;
+                *(&raw mut ST.hi).cast::<u32>().add(k) += 256;
+                ST.wrapped = 1;
+            }
+        }
+    }
+
     // Counts 64-byte blocks of sixteen "ddd\n" lines; returns where it
     // stopped (the first block that isn't sixteen such lines, or the tail).
     #[target_feature(enable = "simd128")]
-    fn count(input: &[u8], counts: *mut u16) -> usize {
+    fn count(input: &[u8], counts: *mut u8) -> usize {
         // XOR maps a digit to 0..=9 (and nothing else there) and '\n' to 0
         // (and nothing else there), so a block is good when no byte is above
         // its `max`.
@@ -237,101 +265,220 @@ mod wasi {
             if v128_any_true(u8x16_sub_sat(m, max)) {
                 break;
             }
-            // SAFETY: each address is counts plus 2 * (a 3-digit number), in
+            // SAFETY: each address is counts plus a 3-digit number, in
             // bounds of the 1000 counts, which only this loop uses meanwhile.
             unsafe {
-                bump(counts, offsets(e0));
-                bump(counts, offsets(e1));
-                bump(counts, offsets(e2));
-                bump(counts, offsets(e3));
+                bump(counts, numbers(e0));
+                bump(counts, numbers(e1));
+                bump(counts, numbers(e2));
+                bump(counts, numbers(e3));
             }
             i += 64;
+        }
+        if i != 0 {
+            // The increments above let a count wrap past 255, and carry into
+            // the counts after it (see `bump`). Each wrap leaves the counts
+            // adding up to at least 255 less than they should, so one sum
+            // per call finds out, and the lines are then counted again.
+            let sum = byte_sum(counts);
+            // SAFETY: ST.sum is only used here and in inc, one at a time.
+            unsafe {
+                if sum == ST.sum + (i / 4) as u32 {
+                    ST.sum = sum;
+                } else {
+                    recount(&input[..i]);
+                }
+            }
         }
         i
     }
 
-    // Byte offsets 2 * (100a + 10b + c) of four checked lines, digits a, b,
-    // c and a 0 for the '\n'. As u16 lanes a line is x = a + 256b, then c:
-    // 200x - (-14356) * (x >> 8), i.e. 200x + 14356b, wraps to 200a + 20b
-    // (51200b + 14356b = 65556b, which is 20b mod 65536), the c lane is
-    // 2x - 0 = 2c, and the pairwise add sums the two.
+    // The 1000 counts added up.
     #[inline(always)]
-    fn offsets(e: v128) -> v128 {
-        let y = i16x8_sub(
-            i16x8_mul(e, i16x8(200, 2, 200, 2, 200, 2, 200, 2)),
-            i16x8_mul(u16x8_shr(e, 8), i16x8(-14356, 0, -14356, 0, -14356, 0, -14356, 0)),
-        );
-        u32x4_extadd_pairwise_u16x8(y)
+    fn byte_sum(c: *const u8) -> u32 {
+        // SAFETY (all loads): within the 1000 counts.
+        let pairs = |i: usize| u16x8_extadd_pairwise_u8x16(unsafe { v128_load(c.add(i).cast()) });
+        // u16 lanes: each takes at most 32 sums of two bytes, 16320. Four
+        // vectors per iteration: a Cranelift loop pays for every round (an
+        // epoch check, and every live vector spilled and reloaded).
+        let mut a = u16x8_splat(0);
+        let mut b = u16x8_splat(0);
+        let mut i = 0;
+        while i < 960 {
+            a = u16x8_add(a, u16x8_add(pairs(i), pairs(i + 16)));
+            b = u16x8_add(b, u16x8_add(pairs(i + 32), pairs(i + 48)));
+            i += 64;
+        }
+        a = u16x8_add(a, pairs(960));
+        b = u16x8_add(b, pairs(976));
+        a = u16x8_add(a, u16x8_extadd_pairwise_u8x16(unsafe { v128_load64_zero(c.add(992).cast()) }));
+        let one = i16x8_splat(1);
+        let s = u32x4_add(i32x4_dot_i16x8(a, one), i32x4_dot_i16x8(b, one));
+        let s = u32x4_add(s, i64x2_shuffle::<1, 0>(s, s));
+        u32x4_extract_lane::<0>(s) + u32x4_extract_lane::<1>(s)
     }
 
-    // Adds one to the count at each of four byte offsets from c.
-    // SAFETY: the caller passes offsets of entries of the counts, which
-    // nothing else is using. They can't wrap: see `since`.
-    #[inline(always)]
-    unsafe fn bump(c: *mut u16, a: v128) {
-        unsafe {
-            *c.byte_add(u32x4_extract_lane::<0>(a) as usize) += 1;
-            *c.byte_add(u32x4_extract_lane::<1>(a) as usize) += 1;
-            *c.byte_add(u32x4_extract_lane::<2>(a) as usize) += 1;
-            *c.byte_add(u32x4_extract_lane::<3>(a) as usize) += 1;
+    // After `count` wrapped a count on these "ddd\n" lines: takes them all
+    // back, last line first (each step undoes one `bump` exactly, carries
+    // included; ST.sum was left alone), and counts them again one by one,
+    // noting each wrap.
+    #[cold]
+    #[inline(never)]
+    fn recount(lines: &[u8]) {
+        let number = |l: &[u8]| (l[0] - b'0') as usize * 100 + (l[1] - b'0') as usize * 10 + (l[2] - b'0') as usize;
+        for l in lines.chunks_exact(4).rev() {
+            let k = number(l);
+            assert!(k < 1000);
+            // SAFETY: k < 1000, so the four bytes are in the counts and
+            // their spare bytes; see `inc`.
+            unsafe {
+                let c = (&raw mut ST.counts).cast::<u8>().add(k).cast::<u32>();
+                c.write_unaligned(c.read_unaligned().wrapping_sub(1));
+            }
+        }
+        for l in lines.chunks_exact(4) {
+            inc(number(l));
         }
     }
 
-    // Keeps each lane's three highest keys in t, highest first: a branchless
-    // min/max insertion network.
+    // The numbers 100a + 10b + c of four checked lines (digits a, b, c and
+    // a 0 for the '\n'), each in the high half of its u32 lane. As u16 lanes
+    // a line is x = a + 256b, then c. 2561x wraps to a + 256(10a + b), as
+    // 256 * 2560b is a multiple of 65536; the c lane becomes 256c. The dot
+    // product with the same (2561, 256) is 65536(100a + 10b + c) plus
+    // 5121a + 256b, which stays below 65536. (On x86 that is one pmullw and
+    // one pmaddwd, and one constant to keep in a register.)
     #[inline(always)]
-    fn insert(t: &mut [v128; 3], v: v128) {
-        let x = u32x4_min(t[0], v);
-        t[0] = u32x4_max(t[0], v);
-        let y = u32x4_min(t[1], x);
-        t[1] = u32x4_max(t[1], x);
-        t[2] = u32x4_max(t[2], y);
+    fn numbers(e: v128) -> v128 {
+        let m = i16x8(2561, 256, 2561, 256, 2561, 256, 2561, 256);
+        i32x4_dot_i16x8(i16x8_mul(e, m), m)
     }
 
-    // top3_product over u16 counts, keys built four at a time in two
-    // independent sets of lanes; the overall top three are among the lanes'
-    // top threes: merge the sets, then fold lanes 2-3 into 0-1 and lane 1
-    // into lane 0 (each lane's keys are distinct from the other's).
+    // Adds one to the count of each of four numbers (from `numbers`), as a
+    // 32-bit add on the four bytes from the count on: Cranelift's x86 code
+    // does that in one `add [mem], 1`, where a byte takes a load, an add and
+    // a store. Until a count passes 255 it is the same thing; then the carry
+    // goes into the next count (or the spare bytes), and `count` finds out.
+    // SAFETY: the caller passes numbers below 1000, and nothing else is
+    // using the counts.
+    #[inline(always)]
+    unsafe fn bump(c: *mut u8, a: v128) {
+        macro_rules! lane {
+            ($n:literal) => {
+                // SAFETY: bytes k..k + 4, k < 1000, of the 1004.
+                unsafe {
+                    let p = c.add(u16x8_extract_lane::<$n>(a) as usize).cast::<u32>();
+                    p.write_unaligned(p.read_unaligned().wrapping_add(1));
+                }
+            };
+        }
+        lane!(1);
+        lane!(3);
+        lane!(5);
+        lane!(7);
+    }
+
+    // Keeps each lane's three highest bytes in $t0 >= $t1 >= $t2: a
+    // branchless min/max insertion network.
+    macro_rules! insert {
+        ($t0:ident, $t1:ident, $t2:ident, $v:expr) => {
+            let v = $v;
+            let x = u8x16_min($t0, v);
+            $t0 = u8x16_max($t0, v);
+            let y = u8x16_min($t1, x);
+            $t1 = u8x16_max($t1, x);
+            $t2 = u8x16_max($t2, y);
+        };
+    }
+
+    // top3_product over byte counts (none wrapped), in two passes: first the
+    // third highest count (with repeats), from each lane's top three folded
+    // into lane 0; then only the numbers counted at least that often, a
+    // handful unless many tie, go through the scalar key compare.
     #[target_feature(enable = "simd128")]
-    fn top3_simd(counts: &[u16; 1000]) -> u64 {
-        let mut a = [u32x4_splat(0); 3];
-        let mut b = [u32x4_splat(0); 3];
-        let mut n = u32x4(0, 1, 2, 3);
-        for c in counts.chunks_exact(8) {
-            // SAFETY: c has 8 u16s.
-            let v = unsafe { v128_load(c.as_ptr().cast()) };
-            let lo = v128_or(u32x4_shl(u32x4_extend_low_u16x8(v), 10), n);
-            n = u32x4_add(n, u32x4_splat(4));
-            let hi = v128_or(u32x4_shl(u32x4_extend_high_u16x8(v), 10), n);
-            n = u32x4_add(n, u32x4_splat(4));
-            insert(&mut a, lo);
-            insert(&mut b, hi);
+    fn top3_simd(c: *const u8) -> u64 {
+        // SAFETY (all loads): within the 1000 counts; the last 8 are loaded
+        // into a vector's low half, the rest of it zero.
+        let load = |i: usize| unsafe { v128_load(c.add(i).cast()) };
+        let last = unsafe { v128_load64_zero(c.add(992).cast()) };
+        let z = u8x16_splat(0);
+        let (mut a0, mut a1, mut a2, mut b0, mut b1, mut b2) = (z, z, z, z, z, z);
+        let mut i = 0;
+        while i < 960 {
+            insert!(a0, a1, a2, load(i));
+            insert!(b0, b1, b2, load(i + 16));
+            insert!(a0, a1, a2, load(i + 32));
+            insert!(b0, b1, b2, load(i + 48));
+            i += 64;
         }
-        for v in b {
-            insert(&mut a, v);
+        insert!(a0, a1, a2, load(960));
+        insert!(b0, b1, b2, load(976));
+        insert!(a0, a1, a2, last);
+        insert!(a0, a1, a2, b0);
+        insert!(a0, a1, a2, b1);
+        insert!(a0, a1, a2, b2);
+        // Lanes 8-15 into 0-7, then 4-7 into 0-3, 2-3 into 0-1, 1 into 0.
+        let (s0, s1, s2) = (i64x2_shuffle::<1, 0>(a0, a0), i64x2_shuffle::<1, 0>(a1, a1), i64x2_shuffle::<1, 0>(a2, a2));
+        insert!(a0, a1, a2, s0);
+        insert!(a0, a1, a2, s1);
+        insert!(a0, a1, a2, s2);
+        let (s0, s1, s2) = (u64x2_shr(a0, 32), u64x2_shr(a1, 32), u64x2_shr(a2, 32));
+        insert!(a0, a1, a2, s0);
+        insert!(a0, a1, a2, s1);
+        insert!(a0, a1, a2, s2);
+        let (s0, s1, s2) = (u64x2_shr(a0, 16), u64x2_shr(a1, 16), u64x2_shr(a2, 16));
+        insert!(a0, a1, a2, s0);
+        insert!(a0, a1, a2, s1);
+        insert!(a0, a1, a2, s2);
+        let (s0, s1, s2) = (u64x2_shr(a0, 8), u64x2_shr(a1, 8), u64x2_shr(a2, 8));
+        insert!(a0, a1, a2, s0);
+        insert!(a0, a1, a2, s1);
+        insert!(a0, a1, a2, s2);
+        let _ = (a0, a1);
+        let third = u8x16_extract_lane::<0>(a2);
+        if third == 0 {
+            // Fewer than three numbers seen: every number would qualify.
+            // SAFETY: k < 1000.
+            return top3_product(|k| unsafe { *c.add(k) } as u32);
         }
-        let s = a.map(|v| i32x4_shuffle::<2, 3, 0, 1>(v, v));
-        for v in s {
-            insert(&mut a, v);
+        let th = u8x16_splat(third);
+        let (mut t0, mut t1, mut t2) = (0, 0, 0);
+        // The numbers i + (a set bit of m): the highest keys stay in t0-t2.
+        macro_rules! take {
+            ($m:expr) => {
+                let mut m: u64 = $m;
+                while m != 0 {
+                    let k = i + m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    // SAFETY: k < 1000: a zero lane is below `third`.
+                    let x = (unsafe { *c.add(k) } as u32) << 10 | k as u32;
+                    let y = t0.min(x);
+                    t0 = t0.max(x);
+                    let z = t1.min(y);
+                    t1 = t1.max(y);
+                    t2 = t2.max(z);
+                }
+            };
         }
-        let s = a.map(|v| i32x4_shuffle::<1, 0, 3, 2>(v, v));
-        for v in s {
-            insert(&mut a, v);
+        let mask = |v: v128| u8x16_bitmask(u8x16_ge(v, th)) as u64;
+        i = 0;
+        while i < 960 {
+            let (v0, v1, v2, v3) = (load(i), load(i + 16), load(i + 32), load(i + 48));
+            let m = u8x16_max(u8x16_max(v0, v1), u8x16_max(v2, v3));
+            if v128_any_true(u8x16_ge(m, th)) {
+                take!(mask(v0) | mask(v1) << 16 | mask(v2) << 32 | mask(v3) << 48);
+            }
+            i += 64;
         }
-        let [t0, t1, t2] = a.map(|v| u32x4_extract_lane::<0>(v));
+        take!(mask(load(960)) | mask(load(976)) << 16 | mask(last) << 32);
         super::product(t0, t1, t2)
     }
 
     #[unsafe(no_mangle)]
     extern "C" fn _start() {
-        // SAFETY: these fields are only reached through these references
-        // meanwhile (buf through a slice that dies before the next read).
-        let counts = unsafe { &mut *(&raw mut ST.counts) };
-        let hi = unsafe { &mut *(&raw mut ST.hi) };
-        let since = unsafe { &mut *(&raw mut ST.since) };
+        let counts = unsafe { &raw mut ST.counts }.cast::<u8>();
         let buf = unsafe { &raw mut ST.buf }.cast::<u8>();
         let mut p = Parse { n: 0, digits: false };
-        let mut flushed = false;
         let mut total = 0;
         loop {
             let n = syscall(fd_read, 0, buf, BUF);
@@ -342,34 +489,20 @@ mod wasi {
             if n > BUF || total > CAP {
                 unreachable();
             }
-            // A chunk of n bytes completes at most n / 2 + 1 lines (each new
-            // one takes a digit and an end; one may have begun earlier), and
-            // finish adds one more: flush first if a count could pass 65535.
-            let lines = (n / 2 + 2) as u32;
-            if *since + lines > u16::MAX as u32 {
-                for (h, c) in hi.iter_mut().zip(counts.iter_mut()) {
-                    *h += *c as u32;
-                    *c = 0;
-                }
-                *since = 0;
-                flushed = true;
-            }
-            *since += lines;
-            let c = counts.as_mut_ptr();
-            // SAFETY: buf[..n] was just written by fd_read. count and the
-            // scalar increment share the counts as a raw pointer, each only
-            // touching them inside its own call; k is checked below 1000.
+            // SAFETY: buf[..n] was just written by fd_read, and the slice
+            // dies before the next read. count and inc reach the counts
+            // through raw pointers, each only inside its own call.
             let chunk = unsafe { core::slice::from_raw_parts(buf, n) };
-            p.feed(chunk, &mut |s: &[u8]| count(s, c), &mut |k: usize| {
-                assert!(k < 1000);
-                unsafe { *c.add(k) += 1 }
-            });
+            p.feed(chunk, &mut |s: &[u8]| count(s, counts), &mut inc);
         }
-        p.finish(&mut |k: usize| counts[k] += 1);
-        if !flushed {
+        p.finish(&mut inc);
+        if unsafe { ST.wrapped } == 0 {
             answer(top3_simd(counts));
         } else {
-            answer(top3_product(|k| hi[k] + counts[k] as u32));
+            // SAFETY: k < 1000, and nothing writes the counts any more.
+            answer(top3_product(|k| unsafe {
+                *(&raw const ST.hi).cast::<u32>().add(k) + *counts.add(k) as u32
+            }));
         }
     }
 }
