@@ -23,7 +23,7 @@ if (!globalThis.gc) {
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const [D, P] = process.argv.slice(2, 4).map(Number);
 const N = Number(process.argv[4] ?? 2000), seed = Number(process.argv[5] ?? 1);
-if (![1, 2, 3, 4, 6].includes(D) || ![1, 2].includes(P) || !(N >= 0)) {
+if (![1, 2, 3, 4, 5, 6].includes(D) || ![1, 2].includes(P) || !(N >= 0)) {
   console.error("usage: node tools/fuzz.mjs <day> <part> [N=2000] [seed=1]");
   process.exit(2);
 }
@@ -183,6 +183,51 @@ const gen = {
       }
       const ls = []; for (let i = 0; i < s.length;) { const k = pick([1, 2, 6, 7, 8, 9, 16, int(0, 40)]); ls.push(s.slice(i, i + k)); i += Math.max(k, 1); }
       if (rnd() < 0.05) ls.splice(int(0, ls.length), 0, "");
+      return lines(ls);
+    },
+  },
+  5: {
+    edges() {
+      const all = "[oct] [1->9] [*9] [*5] [/3] [6] [bksp] [9] [0->2] [12->3] [->7] [5->] [*0] [/1] [007] [99999999999]";
+      return [["empty", ""], ["newline only", "\n"], ["example", "[9] [*9] [/2] [1->9] [oct] [bksp]\n"],
+        ["like the real input", "[oct] [1->9] [*9] [*5] [/3] [6] [bksp] [9] [0->2]\n"],
+        ["one zero", "[0]"], ["leading zeros", "[007] [00] [*007] [/007] [01->002]\n"],
+        ["to u64 max", "[1844674407] [370955161] [5] [/2]\n"], ["past u64", "[1844674407] [370955161] [6] [bksp] [oct]\n"],
+        ["mul past u64", "[*1099511627776] [3] [7]\n"], ["mul by 2^64", "[*18446744073709551616] [3]\n"], ["mul to u64 edge", "[4294967296] [*4294967295] [*4294967296] [1->2]\n"],
+        ["appends to 39 digits", "[1234567890123] [bksp]\n"],
+        ["empty A", "[->5] [3]\n"], ["empty B", "[1->] [12] [/2]\n"], ["plus sign", "[*+5] [/+3] [3]\n"], ["plus append", "[+5]\n"], ["plus zero", "[+0] [/2] [00]\n"],
+        ["oct only", "[oct] [7]\n"], ["bksp only", "[bksp]"], ["no brackets", "5 *3 oct\n"], ["double brackets", "[[5]] [[*3]]\n"],
+        ["tabs, CRLF, lines", "[3]\t[*7]\r\n[oct]\n\n  [1->4]\r\n"], ["every kind, 16 buttons", all + "\n"],
+        ["20 buttons", Array.from({ length: 20 }, (_, i) => `[${i}]`).join(" ")],
+        ["multi-digit replaces", "[123] [*1001] [12->345] [3->] [45->6] [00->1] [bksp]\n"],
+        ["big frontier past 10^8", "[99999] [*999] [1->2] [9->8] [oct]\n"]];
+    },
+    random() {
+      const digs = (n) => Array.from({ length: n }, () => int(0, 9)).join("");
+      const num = () => {
+        const r = rnd();
+        const n = r < 0.6 ? 1 : r < 0.8 ? int(2, 3) : r < 0.95 ? int(4, 10) : int(11, 25);
+        let d = digs(n);
+        if (n > 1 && rnd() < 0.7) d = int(1, 9) + d.slice(1);
+        return d;
+      };
+      const btn = () => {
+        const k = pick(["app", "app", "app", "mul", "mul", "div", "div", "rep", "rep", "rep", "oct", "bksp"]);
+        if (k === "app") return num();
+        if (k === "mul") return "*" + num();
+        if (k === "div") { let d = num(); if (/^0+$/.test(d) && rnd() < 0.9) d = String(int(1, 9)); return "/" + d; }
+        if (k === "rep") {
+          const s = () => { const r = rnd(); return r < 0.75 ? String(int(0, 9)) : r < 0.95 ? digs(int(2, 3)) : r < 0.98 ? "" : digs(int(4, 8)); };
+          return s() + "->" + s();
+        }
+        return k;
+      };
+      const n = pick([1, 2, 3, 5, 8, 9, 9, 10, 12, 15, int(1, 20)]);
+      let bs = Array.from({ length: n }, btn);
+      if (rnd() < 0.2) { const b = pick(bs); bs.splice(int(0, bs.length), 0, b); }
+      bs = bs.map((b) => (rnd() < 0.97 ? `[${b}]` : b));
+      if (rnd() < 0.8) return bs.join(" ") + (rnd() < 0.8 ? "\n" : "");
+      const ls = []; for (let i = 0; i < bs.length;) { const k = int(1, 5); ls.push(bs.slice(i, i + k).join(pick([" ", "  ", "\t"]))); i += k; }
       return lines(ls);
     },
   },
