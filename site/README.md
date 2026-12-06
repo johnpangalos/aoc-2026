@@ -1,9 +1,10 @@
 # AoC 2026 optimization write-up
 
-A two-page site about how this repo's `_opt` solutions were optimized:
+A three-page site about how this repo's `_opt` solutions were optimized:
 
 - `/`: the agent harness (one lead session, five helper sessions, a task board on a git branch)
 - `/optimization`: what changed and how it was measured
+- `/round-2`: the board's move to Wasmtime on x86, the grader built for it, and the standings
 
 React Router (framework mode, SSR) on Cloudflare Workers, with `@workers-comp/ui`.
 It builds and deploys with the Cloudflare CLI, `cf`; the Worker is configured in
