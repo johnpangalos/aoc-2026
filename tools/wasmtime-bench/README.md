@@ -91,10 +91,18 @@ instructions each module costs inside the runner's timed windows
 runner for x86_64-unknown-linux-gnu in Docker and runs it under qemu-user
 with a small TCG plugin (`x86-insn/insn_window.c`) that counts the main
 thread's instructions between the runner's own CLOCK_THREAD_CPUTIME_ID
-reads. It prints, per module, the cheapest timed sample of 5 runs: the
-module's own code repeats exactly, the host's side moves by a few hundred.
-`x86-insn/less.sh input.txt new.wasm old.wasm` fails unless new costs
-fewer; `x86-insn/disas.sh a.wasm` prints the x86 code Cranelift makes.
+reads. Each module runs 5 times (`RUNS`) and each run counts as its
+cheapest timed sample. The table's columns are `instantiate _start total
+hi answer module`: `total` is the cheapest of the 5 runs (its instantiate
+plus its `_start`) and `hi` the dearest. The module's own code repeats
+exactly; the host's side moves by a few hundred (the cheapest sample of a
+process spanned 407-547 over 100 processes on day 1's input). Modules are
+copied in as 001.wasm, 002.wasm..., so two paths with one file name are
+measured separately. `x86-insn/less.sh input.txt new.wasm old.wasm` says
+ok only when the answers match and new's `hi` is more than 600 (its
+`MARGIN`, the noise) below old's `total`, so the same bytes never pass
+against themselves; `x86-insn/disas.sh a.wasm` prints the x86 code
+Cranelift makes.
 `RUNNER_SRC` names the directory with the runner's source if it isn't this
 one.
 

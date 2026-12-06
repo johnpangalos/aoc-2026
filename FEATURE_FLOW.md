@@ -48,9 +48,12 @@ run-my-wasm leaderboard (ranked by exec time, wasm size breaks ties).
 - x86 instruction count: `sh tools/wasmtime-bench/x86-insn/run.sh day_0D/input.txt a.wasm
   b.wasm ...` runs the board's runner, built for x86-64, under qemu-user in Docker and
   counts the instructions inside its timed windows (tools/wasmtime-bench/README.md).
-  Exact for the module's own code, ±150 for the host's; user-mode only, so it ranks builds
+  Exact for the module's own code; the host's share moves by a few hundred between runs
+  (spreads of 407-547 measured), so the table gives `total`, the cheapest of 5 runs, and
+  `hi`, the dearest. User-mode only, so it ranks builds
   with the same pages and WASI calls and says nothing about page faults.
-  `x86-insn/less.sh input new.wasm old.wasm` fails unless new costs fewer.
+  `x86-insn/less.sh input new.wasm old.wasm` fails unless new's `hi` is more than 600 (the
+  noise margin) below old's `total`.
 - Day 1 layout: `node tools/d1-layout.mjs` fails unless both day 1 opt builds touch one
   4 KiB page with at most 4 reads and 1 write on input.txt (1 wasm page, no data, no globals).
 - Day 1 property test: `node tools/d1-prop.mjs P wasm/day_01_part_P_opt.wasm [old.wasm]
