@@ -1,0 +1,21 @@
+[package]
+name = "board-runner"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Same engine versions and features as the leaderboard's published runner
+# (see ../README.md), so modules compile and run the same way.
+[dependencies]
+rustix = { version = "1.1", features = ["time"] }
+tempfile = "3"
+wasmtime = { version = "=51.0.0", default-features = false, features = [
+  "cranelift",
+  "gc-drc",
+  "runtime",
+  "std",
+] }
+wasmtime-wasi = { version = "=51.0.0", default-features = false, features = ["p1"] }
+
+[profile.release]
+codegen-units = 1
