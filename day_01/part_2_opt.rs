@@ -171,6 +171,19 @@ mod wasi {
         hi: [0; 1000],
     };
 
+    // The read buffer for the input, apart from ST: big enough that an
+    // ordinary input (8 KB) arrives in one fd_read, then the EOF read. On
+    // the board's Wasmtime (Linux, x86) each WASI call costs about twice a
+    // fresh 4 KiB page (tools/wasmtime-bench/README.md, "Floor costs"), so
+    // two reads into three pages beat four reads into ST's one. Zeroed, so
+    // no data segment; ST (8 KiB) after the 16 KiB stack plus this end at
+    // 64 KiB, keeping memory at one wasm page. Longer inputs take more
+    // reads, as before.
+    const IN: usize = 65536 - 16384 - 8192;
+    #[repr(C, align(64))]
+    struct Input([u8; IN]);
+    static mut INPUT: Input = Input([0; IN]);
+
     // One fd_read/fd_write of `len` bytes at `buf` on `fd`; returns how many
     // bytes it moved. Any error traps.
     fn syscall(
@@ -484,22 +497,22 @@ mod wasi {
     #[unsafe(no_mangle)]
     extern "C" fn _start() {
         let counts = unsafe { &raw mut ST.counts }.cast::<u8>();
-        let buf = unsafe { &raw mut ST.buf }.cast::<u8>();
+        let input = unsafe { &raw mut INPUT }.cast::<u8>();
         let mut p = Parse { n: 0, digits: false };
         let mut total = 0;
         loop {
-            let n = syscall(fd_read, 0, buf, BUF);
+            let n = syscall(fd_read, 0, input, IN);
             if n == 0 {
                 break;
             }
             total += n;
-            if n > BUF || total > CAP {
+            if n > IN || total > CAP {
                 unreachable();
             }
-            // SAFETY: buf[..n] was just written by fd_read, and the slice
+            // SAFETY: input[..n] was just written by fd_read, and the slice
             // dies before the next read. count and inc reach the counts
             // through raw pointers, each only inside its own call.
-            let chunk = unsafe { core::slice::from_raw_parts(buf, n) };
+            let chunk = unsafe { core::slice::from_raw_parts(input, n) };
             p.feed(chunk, &mut |s: &[u8]| count(s, counts), &mut inc);
         }
         p.finish(&mut inc);

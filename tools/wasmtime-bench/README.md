@@ -48,3 +48,29 @@ What it shows:
 - The board's absolute times (55-91 us) are 4-8x the microVM's (6-24 us). With one submission per build, possibly on different machines, its noise is unknown; a ±15% spread between submissions would explain the b_simd point by itself. Treat the board's b_simd2881 number as unexplained, not as a page-cost law.
 
 Use the Firecracker table for decisions (lowest noise, same OS and user as the board); confirm a close call in `bare` too.
+
+## Floor costs
+
+The board is now one dedicated Linux x86-64 VPS (Wasmtime 51, same runner).
+macOS hides two of its costs: 16 KiB pages and cheap WASI calls. A closer
+local stand-in is the board's own Containerfile built natively for arm64
+Linux in Docker (4 KiB pages):
+
+    docker build -f tools/wasmtime-bench/Containerfile.txt -t aoc-benchmark-arm tools/wasmtime-bench
+    docker run --rm --cpus=1 --network=none -v "$PWD:/w" --entrypoint sh aoc-benchmark-arm \
+      -c 'cd /w && AOC_BENCH=/usr/local/bin/aoc-benchmark sh tools/wasmtime-bench/batch.sh day_01/input.txt 30 a.wasm b.wasm'
+
+Hand-written WAT probes measured that way (cpuMedianNs, 2026-12-06):
+
+| what | cost |
+|---|---|
+| instantiate, memory of 0 / 1 wasm page | 5.3-5.7 / 6.4-7.0 us |
+| first WASI call (wasmtime-wasi's lazy p1 init) plus one fd_write | +6 us |
+| each further fd_read (data or EOF alike) | ~1.8 us |
+| each fresh 4 KiB page touched | ~0.9 us |
+| memory max, read size (4 KB vs 60 KB), grow vs initial page | no gain |
+
+So a WASI call costs about two fresh pages: read the whole input in one
+fd_read (plus the EOF read) even if it takes a few more pages. A module
+doing read + EOF read + write of "0" is the floor (~17.4 us there); day 2
+sits on it.
