@@ -23,6 +23,7 @@ import type { Route } from "./+types/root";
 const pages = [
   { to: "/", label: "The harness" },
   { to: "/optimization", label: "The optimization" },
+  { to: "/round-2", label: "Round 2: Wasmtime" },
 ];
 
 export function Layout({ children }: { children: React.ReactNode }) {

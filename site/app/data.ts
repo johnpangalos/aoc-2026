@@ -55,3 +55,29 @@ export const tasks: Task[] = [
   { id: "T33", title: "Grow input memory on demand", outcome: "merged", note: "17 → 1 page: −30 µs on every file. Lead fixed a soundness bug." },
   { id: "T34", title: "d3p1 per-row '#' list", outcome: "merged", note: "5 → 1 page, no global cap; −10 to −13 µs." },
 ];
+
+/** Round 2: run-my-wasm standings after the Wasmtime round (best verified exec time, µs). */
+export const standings = [
+  { file: "d1p1", label: "Day 1 · part 1", ours: 38.77, size: 959, next: 51.74, note: "From the older 959 B build on a fast host. The 2614 B one-page build is faster on our grader." },
+  { file: "d1p2", label: "Day 1 · part 2", ours: 55.01, size: 2734, next: 61.4 },
+  { file: "d2p1", label: "Day 2 · part 1", ours: 24.48, size: 959, next: 32.9 },
+  { file: "d2p2", label: "Day 2 · part 2", ours: 31.53, size: 593, next: 40.59 },
+  { file: "d3p1", label: "Day 3 · part 1", ours: 83.8, size: 1785, next: 101.07 },
+  { file: "d3p2", label: "Day 3 · part 2", ours: 202.57, size: 4795, next: 429.39 },
+] as const;
+
+/** Round 2 tasks: the claude/d1-board team (D, G) and one helper each for d1p2, d2p1 and d3p2 (P). */
+export const round2Tasks: Task[] = [
+  { id: "D01", title: "x86 cost ladder", outcome: "research", note: "Minimal wat modules on x86: fd_write ~10 µs, each fresh 4 KiB page ~1.5–2 µs, a data segment ~7–9 µs, memory.grow ~3–4 µs, an extra fd_read ~0–0.5 µs." },
+  { id: "D02", title: "d1p1 in one page, scalar", outcome: "merged", note: "Its own WASI I/O, with the read buffer in the same page as the iovec and counts. −15% against the old build." },
+  { id: "D03", title: "Is SIMD right for Cranelift on x86?", outcome: "no gain", note: "SIMD beat scalar in parse and top-3; every micro-variant tied." },
+  { id: "D04", title: "Cheapest top-3", outcome: "no gain", note: "The SIMD scan costs 0.2–0.3 µs, a scalar scan 2 µs; a running top-3 adds 1.1 µs to the parse." },
+  { id: "D05", title: "Combine D01–D04", outcome: "merged", note: "One page, u16 counts with a flush guard, SIMD parse and top-3." },
+  { id: "D06", title: "Chunked reader via aoc.rs", outcome: "dropped", by: "D01", note: "Covered by D02." },
+  { id: "D07", title: "SIMD in one page", outcome: "merged", by: "D02", note: "−22% against the old build, at the read+read+write floor." },
+  { id: "D08", title: "Trim d1p1 under 2.7 KiB", outcome: "merged", note: "3421 → 2614 B with no slowdown." },
+  { id: "G01", title: "A grader that runs like the board", outcome: "merged", note: "Firecracker microVM mode, the quietest grader. No setting reproduced the board's SIMD result, which turned out to be board noise." },
+  { id: "P12", title: "d1p2 one-page port", outcome: "merged", note: "d1p1's layout plus a SIMD bottom-3: 0.77–0.79× the old build." },
+  { id: "P21", title: "d2p1 at the I/O floor", outcome: "merged", note: "One page, one fd_read (only line 1 counts), SIMD lap count: within 0.15 µs of a read+write module." },
+  { id: "P32", title: "d3p2 bit grids", outcome: "merged", note: "Rows, columns and both diagonals as bits; each walk step is a popcount of three ANDs. 0.40–0.45× the old build." },
+];
