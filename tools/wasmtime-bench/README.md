@@ -60,7 +60,8 @@ Linux in Docker (4 KiB pages):
     docker run --rm --cpus=1 --network=none -v "$PWD:/w" --entrypoint sh aoc-benchmark-arm \
       -c 'cd /w && AOC_BENCH=/usr/local/bin/aoc-benchmark sh tools/wasmtime-bench/batch.sh day_01/input.txt 30 a.wasm b.wasm'
 
-Hand-written WAT probes measured that way (cpuMedianNs, 2026-12-06):
+Hand-written WAT probes measured that way (cpuMedianNs, 2026-12-06). These
+are arm64 Linux container numbers, not the board's:
 
 | what | cost |
 |---|---|
@@ -70,7 +71,49 @@ Hand-written WAT probes measured that way (cpuMedianNs, 2026-12-06):
 | each fresh 4 KiB page touched | ~0.9 us |
 | memory max, read size (4 KB vs 60 KB), grow vs initial page | no gain |
 
-So a WASI call costs about two fresh pages: read the whole input in one
-fd_read (plus the EOF read) even if it takes a few more pages. A module
-doing read + EOF read + write of "0" is the floor (~17.4 us there); day 2
-sits on it.
+In this container a WASI call costs about two fresh pages. x86 says the
+opposite: the x86 grader runs recorded in FEATURE_FLOW.md ("Performance
+notes (the board's runner: Wasmtime 51)") price a fresh 4 KiB page at
+~1.5-2 us and a further fd_read at ~0-0.5 us, so on the board a fresh page
+costs more than a read. Lay memory out by the x86 numbers: keep what a run
+touches in as few 4 KiB pages as it can, even when that takes another read
+(day 1 reads through a 3072-byte buffer in the page that holds its counts:
+3 reads and the EOF read, one page; `node tools/d1-layout.mjs` checks it).
+Use this container for what carries over to the board: the fixed costs
+and how many 4 KiB pages a module touches. A module doing read + EOF read
++ write of "0" is the floor (~17.4 us there); day 2 sits on it.
+
+## x86 instruction counts
+
+`x86-insn/run.sh input.txt a.wasm b.wasm ...` counts the x86-64
+instructions each module costs inside the runner's timed windows
+(instantiate and `_start`, WASI calls included). It builds the board's
+runner for x86_64-unknown-linux-gnu in Docker and runs it under qemu-user
+with a small TCG plugin (`x86-insn/insn_window.c`) that counts the main
+thread's instructions between the runner's own CLOCK_THREAD_CPUTIME_ID
+reads. It prints, per module, the cheapest timed sample of 5 runs: the
+module's own code repeats exactly, the host's side moves by a few hundred.
+`x86-insn/less.sh input.txt new.wasm old.wasm` fails unless new costs
+fewer; `x86-insn/disas.sh a.wasm` prints the x86 code Cranelift makes.
+`RUNNER_SRC` names the directory with the runner's source if it isn't this
+one.
+
+    sh tools/wasmtime-bench/x86-insn/run.sh day_01/input.txt empty.wasm floor.wasm wasm/day_01_part_1_opt.wasm
+
+The counts are user-mode instructions only. They rank two builds with the
+same pages and WASI calls; they can't price a page fault (kernel time)
+against a call. Day 1's input, 2026-12-06 (`x86-insn/empty.wat` and
+`floor.wat`, assembled with `tools/node_modules/.bin/wasm-as`):
+
+| module | instantiate | `_start` | total |
+|---|---|---|---|
+| empty `_start`, 1 page of memory | 5526 | 264 | 5790 |
+| I/O floor: 3 reads + EOF read + write, no compute | 6006 | 25592 | 31598 |
+| the same with 1 read + EOF read (8 KiB buffer, 3 pages) | 6006 | 16843 | 22849 |
+| d1p1, one page, 64-byte blocks (5f9d2dc) | 6006 | 43327-43699 | 49333-49853 |
+| d1p1, one page, 128-byte blocks | 6006 | 40283-40435 | 46289-46441 |
+| d1p2, one page, 64-byte blocks (5f9d2dc) | 6006 | 43783-43930 | 49789-49936 |
+| d1p2, one page, 128-byte blocks | 6006 | 40554-40582 | 46560-46588 |
+
+So an fd_read is ~4400 instructions inside wasmtime-wasi, whatever it
+reads, and day 1's own code is ~14700 of its ~46400 (it was ~17900).

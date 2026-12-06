@@ -29,8 +29,9 @@ impl Parse {
             // Fast path, at a line start: lines of exactly three digits and '\n'.
             if !self.digits {
                 rest = &rest[fast(rest)..];
-                // On wasm `fast` takes 64-byte blocks; the few lines left
-                // before a chunk's end go through the byte loop below.
+                // On wasm `fast` takes blocks of 128 and 16 bytes; the lines
+                // left before a chunk's end (three at most, if they are all
+                // "ddd\n") go through the byte loop below.
                 #[cfg(not(target_os = "wasi"))]
                 while let [a @ b'0'..=b'9', b @ b'0'..=b'9', c @ b'0'..=b'9', b'\n', tail @ ..] = rest {
                     inc((*a - b'0') as usize * 100 + (*b - b'0') as usize * 10 + (*c - b'0') as usize);
@@ -129,9 +130,9 @@ mod wasi {
     const CAP: usize = 1 << 20;
 
     // Bytes per read: the rest of State's first 4 KiB page, a whole number
-    // of 64-byte blocks.
+    // of 128-byte blocks.
     const BUF: usize = 4096 - 24 - 1000;
-    const _: () = assert!(BUF % 64 == 0);
+    const _: () = assert!(BUF % 128 == 0);
 
     // All mutable state in one static whose first 4 KiB page is all a normal
     // run touches (see claude/d1-D02: a fresh page costs more than an extra
@@ -169,19 +170,6 @@ mod wasi {
         buf: [0; BUF],
         hi: [0; 1000],
     };
-
-    // The read buffer for the input, apart from ST: big enough that an
-    // ordinary input (8 KB) arrives in one fd_read, then the EOF read. On
-    // the board's Wasmtime (Linux, x86) each WASI call costs about twice a
-    // fresh 4 KiB page (tools/wasmtime-bench/README.md, "Floor costs"), so
-    // two reads into three pages beat four reads into ST's one. Zeroed, so
-    // no data segment; ST (8 KiB) after the 16 KiB stack plus this end at
-    // 64 KiB, keeping memory at one wasm page. Longer inputs take more
-    // reads, as before.
-    const IN: usize = 65536 - 16384 - 8192;
-    #[repr(C, align(64))]
-    struct Input([u8; IN]);
-    static mut INPUT: Input = Input([0; IN]);
 
     // One fd_read/fd_write of `len` bytes at `buf` on `fd`; returns how many
     // bytes it moved. Any error traps.
@@ -257,8 +245,9 @@ mod wasi {
         }
     }
 
-    // Counts 64-byte blocks of sixteen "ddd\n" lines; returns where it
-    // stopped (the first block that isn't sixteen such lines, or the tail).
+    // Counts whole "ddd\n" lines from the start of `input`: 128-byte blocks
+    // of 32, then 16-byte blocks of four. Returns where it stopped: the first
+    // block that isn't all such lines, or fewer than 16 bytes from the end.
     #[target_feature(enable = "simd128")]
     fn count(input: &[u8], counts: *mut u8) -> usize {
         // XOR maps a digit to 0..=9 (and nothing else there) and '\n' to 0
@@ -266,27 +255,70 @@ mod wasi {
         // its `max`.
         let key = u8x16(48, 48, 48, 10, 48, 48, 48, 10, 48, 48, 48, 10, 48, 48, 48, 10);
         let max = u8x16(9, 9, 9, 0, 9, 9, 9, 0, 9, 9, 9, 0, 9, 9, 9, 0);
+        // The 128-byte block at input[$i..]: counts its 32 lines, or is
+        // false (and counts nothing) if they aren't 32 "ddd\n" lines.
+        macro_rules! block {
+            ($i:expr) => {{
+                // SAFETY: the caller checked $i + 128 <= input.len();
+                // v128_load has no alignment need.
+                let load = |k: usize| unsafe { v128_load(input.as_ptr().add($i + 16 * k).cast()) };
+                let e0 = v128_xor(load(0), key);
+                let e1 = v128_xor(load(1), key);
+                let e2 = v128_xor(load(2), key);
+                let e3 = v128_xor(load(3), key);
+                let e4 = v128_xor(load(4), key);
+                let e5 = v128_xor(load(5), key);
+                let e6 = v128_xor(load(6), key);
+                let e7 = v128_xor(load(7), key);
+                let m = u8x16_max(
+                    u8x16_max(u8x16_max(e0, e1), u8x16_max(e2, e3)),
+                    u8x16_max(u8x16_max(e4, e5), u8x16_max(e6, e7)),
+                );
+                let good = !v128_any_true(u8x16_sub_sat(m, max));
+                if good {
+                    // SAFETY: each address is counts plus a 3-digit number,
+                    // in bounds of the 1000 counts, which only this function
+                    // uses meanwhile.
+                    unsafe {
+                        bump(counts, numbers(e0));
+                        bump(counts, numbers(e1));
+                        bump(counts, numbers(e2));
+                        bump(counts, numbers(e3));
+                        bump(counts, numbers(e4));
+                        bump(counts, numbers(e5));
+                        bump(counts, numbers(e6));
+                        bump(counts, numbers(e7));
+                    }
+                }
+                good
+            }};
+        }
+        // Two blocks per round: each round of a Cranelift loop costs x86
+        // instructions of its own (an epoch check, and a store and a reload
+        // of each of the three constants), 15 to 19 here.
         let mut i = 0;
-        while i + 64 <= input.len() {
-            // SAFETY: i + 64 <= input.len(); v128_load has no alignment need.
-            let load = |k: usize| unsafe { v128_load(input.as_ptr().add(i + 16 * k).cast()) };
-            let e0 = v128_xor(load(0), key);
-            let e1 = v128_xor(load(1), key);
-            let e2 = v128_xor(load(2), key);
-            let e3 = v128_xor(load(3), key);
-            let m = u8x16_max(u8x16_max(e0, e1), u8x16_max(e2, e3));
-            if v128_any_true(u8x16_sub_sat(m, max)) {
+        while i + 128 <= input.len() {
+            if !block!(i) {
                 break;
             }
-            // SAFETY: each address is counts plus a 3-digit number, in
-            // bounds of the 1000 counts, which only this loop uses meanwhile.
-            unsafe {
-                bump(counts, numbers(e0));
-                bump(counts, numbers(e1));
-                bump(counts, numbers(e2));
-                bump(counts, numbers(e3));
+            i += 128;
+            if i + 128 > input.len() || !block!(i) {
+                break;
             }
-            i += 64;
+            i += 128;
+        }
+        // The rest, four lines at a time: the byte loop in `feed`, at some
+        // 140 x86 instructions a line, is left with at most three lines of
+        // a chunk that is all "ddd\n".
+        while i + 16 <= input.len() {
+            // SAFETY: i + 16 <= input.len().
+            let e = v128_xor(unsafe { v128_load(input.as_ptr().add(i).cast()) }, key);
+            if v128_any_true(u8x16_sub_sat(e, max)) {
+                break;
+            }
+            // SAFETY: as in `block`.
+            unsafe { bump(counts, numbers(e)) };
+            i += 16;
         }
         if i != 0 {
             // The increments above let a count wrap past 255, and carry into
@@ -415,21 +447,23 @@ mod wasi {
         let load = |i: usize| unsafe { v128_load(c.add(i).cast()) };
         let last = unsafe { v128_load64_zero(c.add(992).cast()) };
         let z = u8x16_splat(0);
-        let (mut a0, mut a1, mut a2, mut b0, mut b1, mut b2) = (z, z, z, z, z, z);
-        let mut i = 0;
-        while i < 960 {
-            insert!(a0, a1, a2, load(i));
-            insert!(b0, b1, b2, load(i + 16));
-            insert!(a0, a1, a2, load(i + 32));
-            insert!(b0, b1, b2, load(i + 48));
-            i += 64;
+        let (mut a0, mut a1, mut a2) = (z, z, z);
+        // Straight-line code, 64 bytes a row: as a loop (two sets of lanes,
+        // four vectors a round) this ran 12 x86 instructions a vector, half
+        // of them the loop's own; it runs 7.5 this way, 1.5 of them spills,
+        // as Cranelift puts every load before the first min.
+        macro_rules! rows {
+            ($($r:literal)*) => {$(
+                insert!(a0, a1, a2, load($r * 64));
+                insert!(a0, a1, a2, load($r * 64 + 16));
+                insert!(a0, a1, a2, load($r * 64 + 32));
+                insert!(a0, a1, a2, load($r * 64 + 48));
+            )*};
         }
+        rows!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14);
         insert!(a0, a1, a2, load(960));
-        insert!(b0, b1, b2, load(976));
+        insert!(a0, a1, a2, load(976));
         insert!(a0, a1, a2, last);
-        insert!(a0, a1, a2, b0);
-        insert!(a0, a1, a2, b1);
-        insert!(a0, a1, a2, b2);
         // Lanes 8-15 into 0-7, then 4-7 into 0-3, 2-3 into 0-1, 1 into 0.
         let (s0, s1, s2) = (i64x2_shuffle::<1, 0>(a0, a0), i64x2_shuffle::<1, 0>(a1, a1), i64x2_shuffle::<1, 0>(a2, a2));
         insert!(a0, a1, a2, s0);
@@ -456,6 +490,7 @@ mod wasi {
         }
         let th = u8x16_splat(third);
         let (mut t0, mut t1, mut t2) = (0, 0, 0);
+        let mut i = 0;
         // The numbers i + (a set bit of m): the highest keys stay in t0-t2.
         macro_rules! take {
             ($m:expr) => {
@@ -474,7 +509,6 @@ mod wasi {
             };
         }
         let mask = |v: v128| u8x16_bitmask(u8x16_ge(v, th)) as u64;
-        i = 0;
         while i < 960 {
             let (v0, v1, v2, v3) = (load(i), load(i + 16), load(i + 32), load(i + 48));
             let m = u8x16_max(u8x16_max(v0, v1), u8x16_max(v2, v3));
@@ -490,22 +524,22 @@ mod wasi {
     #[unsafe(no_mangle)]
     extern "C" fn _start() {
         let counts = unsafe { &raw mut ST.counts }.cast::<u8>();
-        let input = unsafe { &raw mut INPUT }.cast::<u8>();
+        let buf = unsafe { &raw mut ST.buf }.cast::<u8>();
         let mut p = Parse { n: 0, digits: false };
         let mut total = 0;
         loop {
-            let n = syscall(fd_read, 0, input, IN);
+            let n = syscall(fd_read, 0, buf, BUF);
             if n == 0 {
                 break;
             }
             total += n;
-            if n > IN || total > CAP {
+            if n > BUF || total > CAP {
                 unreachable();
             }
-            // SAFETY: input[..n] was just written by fd_read, and the slice
+            // SAFETY: buf[..n] was just written by fd_read, and the slice
             // dies before the next read. count and inc reach the counts
             // through raw pointers, each only inside its own call.
-            let chunk = unsafe { core::slice::from_raw_parts(input, n) };
+            let chunk = unsafe { core::slice::from_raw_parts(buf, n) };
             p.feed(chunk, &mut |s: &[u8]| count(s, counts), &mut inc);
         }
         p.finish(&mut inc);

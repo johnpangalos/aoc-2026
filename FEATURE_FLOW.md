@@ -45,6 +45,18 @@ run-my-wasm leaderboard (ranked by exec time, wasm size breaks ties).
   2000` (interleaved in one process, shim; noise floor ±2 us) or `tools/workerd-bench`
   (±1.4 us). Run both orders: workerd-bench has favoured whichever module runs first by
   4-5 us. Back-to-back wasm-run.mjs runs drift ±15% and can't show gains this small.
+- x86 instruction count: `sh tools/wasmtime-bench/x86-insn/run.sh day_0D/input.txt a.wasm
+  b.wasm ...` runs the board's runner, built for x86-64, under qemu-user in Docker and
+  counts the instructions inside its timed windows (tools/wasmtime-bench/README.md).
+  Exact for the module's own code, ±150 for the host's; user-mode only, so it ranks builds
+  with the same pages and WASI calls and says nothing about page faults.
+  `x86-insn/less.sh input new.wasm old.wasm` fails unless new costs fewer.
+- Day 1 layout: `node tools/d1-layout.mjs` fails unless both day 1 opt builds touch one
+  4 KiB page with at most 4 reads and 1 write on input.txt (1 wasm page, no data, no globals).
+- Day 1 property test: `node tools/d1-prop.mjs P wasm/day_01_part_P_opt.wasm [old.wasm]
+  [N=1000] [seed=1]` checks the wasm against a plain model (and an older build) on hostile
+  inputs (counts past 255 and 65535, 1 MiB and 1 MiB + 1, CRLF, bad bytes) plus N random
+  ones, with fd_read handing out whole buffers, 1 byte, and odd sizes. Ties included.
 
 ## Conventions
 
@@ -192,6 +204,40 @@ module. x86 costs (D01 on the `claude/d1-board` team board, EPYC, 40 rounds):
   in reverse and redone with u32 spill counts on the next page. Top/bottom 3 in two passes over the
   bytes (third highest count per lane, then only the numbers that reach it): ~1100 x86
   instructions against ~5600 for the u32 key network. Not measured on x86 yet.
+- x86 instruction counts (tools/wasmtime-bench/x86-insn, d1 input, per sample): an empty
+  `_start` 5.8k; each fd_read ~4.4k inside wasmtime-wasi whatever it reads; 3 reads + EOF
+  + write with no compute 31.6k. d1p1 at 5f9d2dc was 49.6k, 17.9k of it its own code:
+  13.3k the parse (107 a 64-byte block), 1.35k nine lines in `feed`'s byte loop at the
+  end of the input (~140 a line), 1.4k the top 3, 0.9k three byte sums. Now 46.4k / 14.7k:
+  - 128-byte parse blocks, two per loop round: 185 per 128 bytes (5.8 a line, 4 of them
+    the count's `pextrw`, `movzx`, dead `lea` and `add`). Each loop round costs 15-19 of
+    its own (epoch check, 3 constants stored and reloaded, compare and jumps), so halving
+    the rounds twice saved 1.6k. (Timed on arm64 these blocks were level, above; the count
+    says they are 9% of the module's code.)
+  - A 16-byte block loop after the 128-byte one leaves the byte loop at most 3 lines.
+  - The top-3 first pass as straight-line code with one set of lanes: 7.5 a vector
+    against 12 as a loop of four.
+- What didn't cut x86 instructions on d1 (Cranelift 0.138), so don't retry:
+  - An index read back from memory costs what a lane does: `mov eax, [m]` + `mov ecx,
+    eax`. Cranelift folds a load into a zero-extend only for 8- and 16-bit `load`s, which
+    wasm's `load8_u`/`load16_u` aren't; a 32-bit value counts as zero-extended only out
+    of add, sub, mul, and, or, xor and shifts. The `add [mem], 1` always brings a dead
+    `lea` (the address has two uses, the load and the store).
+  - `ptr.add(16 * k)`, a pointer loop, or `unchecked_add` on the address: LLVM's loop
+    strength reduction rewrites them all to the same `i32.add`, never a load offset.
+  - Cranelift keeps loads in program order and sinks pure ops down to their first use
+    with a side effect. Straight-line code over N vectors therefore does all N loads
+    first and spills all but ~14 (+2 each); a load is never folded into the op that uses
+    it unless nothing else that can trap sits between them. A store in between breaks
+    the group up (a volatile store of the running value every 4 vectors took the top-3
+    pass from 566 to 487), which wasn't worth a hack. The byte sum (63 vectors, 304) is
+    at that floor: `add_sat` chains keep LLVM's order and changed nothing.
+  - `i16x8.extadd_pairwise_i8x16_s` reloads its constant for every use (2 instructions
+    against the unsigned one's `pmaddubsw x, [const]`).
+- The count is user-mode only. The 2-read, 3-page d1p1 (6be2a10) runs 39.5k, 7k fewer
+  than the one-page build, all of it the two reads it saves; the two page faults it adds
+  are kernel time the count can't see. Pages against reads is a timing question (the x86
+  grader numbers above), compute within one layout is what the count decides.
 
 ## Standing criteria
 
