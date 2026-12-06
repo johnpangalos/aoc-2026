@@ -141,6 +141,31 @@ median thread-CPU time of instantiate + `_start`, WASI calls included. Time with
   (xor against a second table lookup) was free.
 - Cranelift 0.138 turns division by a constant into a multiply and `i8x16.shuffle` of
   adjacent lanes into one palignr on x86: neither needs working around.
+- Read the x86 code the board will run, don't guess it: a 20-line program on the runner's
+  Cargo.lock (wasmtime with `all-arch`, `Config::target("x86_64-unknown-linux-gnu")`,
+  `epoch_interruption(true)`, `cranelift_flag_enable("has_avx")` etc., then
+  `precompile_module`) writes an ELF that `objdump -d -M intel` disassembles. Count
+  instructions per loop iteration: the arm64 code timed locally differs a lot (other
+  lowerings, address arithmetic), so local timings hide x86-only costs. Still confirm on
+  the x86 grader.
+- What Cranelift's x86 code costs (from that disassembly, d1):
+  - A loop back-edge is an epoch check (5 instructions) plus a store and a reload of every
+    vector live across it, constants included (no callee-saved xmm registers): a
+    two-vector top-3 loop spent 12 of its 33 instructions on spills. Do 4+ vectors per
+    iteration and keep few vectors live. LLVM unrolls short fixed loops fully (d1's
+    63-vector byte sum is straight-line code: bigger wasm, no loop cost).
+  - A lane to a scalar index is 2 instructions (`pextrw` + `movzx`, or `pextrd` + `mov`),
+    an 8- or 16-bit count increment 3 more (load, add, store). A 32- or 64-bit one is a
+    single `add dword [mem], 1` (plus a dead `lea`), so d1 bumps its byte counts with an
+    unaligned u32 add: 4 per line. A scalar index loaded from memory also costs 2
+    (`movzx` + `mov`): a two-pass "store the numbers, then count them" parse was 6 per
+    line against 5.
+  - `u32x4_extadd_pairwise_u16x8` is 3 instructions with 3 constants; `i32x4_dot_i16x8`
+    is one `pmaddwd`, `u16x8_extadd_pairwise_u8x16` one `pmaddubsw`. d1 decodes four
+    "ddd\n" lines with one `pmullw` and one `pmaddwd` (was 7 instructions).
+  - OR-ing 16 values into a flag inside a block runs out of scalar registers: they were
+    spilled and reloaded. Check afterwards from memory instead (d1 sums the counts).
+  - LLVM leaves `ptr.add(i + 16)` as an add, not a load offset: 3 `lea` per 4 loads.
 
 **Local Mac timings did not predict the board** (d1p1 SIMD: 0.73x locally, 1.11x on the
 board), so time on x86 Linux: push a `bench/<name>` branch with `bench/candidates/*.wasm`
@@ -159,6 +184,14 @@ module. x86 costs (D01 on the `claude/d1-board` team board, EPYC, 40 rounds):
   Smaller blocks (16/32 B) or a scalar parse cost 1-2.5 us; opt-level s used the shadow
   stack; a closure capturing references, passed into a `#[target_feature]` fn, or
   `black_box` in main, spills to the shadow stack (a fresh page, 2-6 us).
+- d1p1/d1p2 since: byte counts (1000 B instead of 2000) leave a 3072-byte buffer in the
+  same page, so an 8 KB input takes 3 reads + EOF instead of 4 + EOF (a data read is
+  ~0.4 us locally; one page can't do fewer: two reads of 4 KB leave no room for any
+  counts). A count wrapping past 255 (and, with the u32 add, carrying into the next
+  count) is found by summing the counts once per read; those lines are then taken back
+  in reverse and redone with u32 spill counts on the next page. Top/bottom 3 in two passes over the
+  bytes (third highest count per lane, then only the numbers that reach it): ~1100 x86
+  instructions against ~5600 for the u32 key network. Not measured on x86 yet.
 
 ## Standing criteria
 
