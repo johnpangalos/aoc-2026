@@ -123,6 +123,13 @@ median thread-CPU time of instantiate + `_start`, WASI calls included. Time with
   (slower). memory.fill of 4 KB is only ~0.05 us.
 - Measure compute in isolation by looping the solve 100x inside a throwaway build (no
   output inside the loop): the runner's noise is bigger than most compute changes.
+- Line loops: don't let the next load's address wait on this line's newline search (d4:
+  "load 16 at line start, find '\n', jump past it" ran ~9 ns per line, slower than a
+  branchless byte loop). Find newlines at a fixed stride (16 or 64 bytes) and iterate the
+  bit mask; 64-byte groups paid for d4p1's line scan, not for d4p2's copying strip.
+- Compacting in place with wide stores (d4p2 strips newlines into the read buffer): a
+  store can overwrite bytes behind the read point, so read them before, or carry what is
+  needed (the '\r' flag) instead of re-reading.
 
 **Local Mac timings did not predict the board** (d1p1 SIMD: 0.73x locally, 1.11x on the
 board), so time on x86 Linux: push a `bench/<name>` branch with `bench/candidates/*.wasm`

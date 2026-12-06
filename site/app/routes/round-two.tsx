@@ -1,6 +1,6 @@
 import { Alert, Badge, Card, CardCode, CardContent, CardDescription, CardDetail, CardDetails, CardHeader, CardMeta, CardTitle, Link } from "@workers-comp/ui";
 import { statusFor } from "~/components/task-ledger";
-import { round2Tasks, standings } from "~/data";
+import { day4, round2Tasks, standings } from "~/data";
 import type { Route } from "./+types/round-two";
 
 export function meta({}: Route.MetaArgs) {
@@ -57,6 +57,24 @@ const levers = [
     tasks: "D08",
     body: "Size breaks ties, so the d1p1 team trimmed its build from 3421 to 2614 B with no slowdown on the grader.",
     gain: "−807 B",
+  },
+];
+
+const day4Levers = [
+  {
+    title: "Every line in one step",
+    file: "d4p1",
+    body: "Every line of the input is at most 8 bytes. Four shuffles line up all 28 byte pairs, one compare finds the clashing ones (two different colours), and one more finds the first period w with no clash a multiple of w apart. No branch depends on the line.",
+  },
+  {
+    title: "Sixteen periods at a time",
+    file: "d4p2",
+    body: "Almost every candidate period is wrong. The first 16 known colours are each compared with the 16 bytes w to w + 15 after them, which rules out 16 periods per pass; only ~0.5% of wrong ones reach the full row-by-row check.",
+  },
+  {
+    title: "A fixed stride through the lines",
+    file: "both",
+    body: "Jumping from one newline to the next made each load wait on the last search (~9 ns a line). Finding newlines 16 or 64 bytes at a time and walking the bit mask took part 2's newline strip from ~38 to ~10 µs on the local runner.",
   },
 ];
 
@@ -135,6 +153,55 @@ export default function RoundTwo() {
               <CardDetails>
                 <CardDetail term="Effect">{l.gain}</CardDetail>
               </CardDetails>
+            </CardContent>
+          </Card>
+        ))}
+      </div>
+
+      <h2>Day 4</h2>
+      <p className="prose">
+        Day 4 asks for the shortest repeating instruction sequence that prints each barcode, with <code>?</code> matching
+        any colour: per line in part 1, over the whole input joined into one 20,000-byte barcode in part 2. Both opts were
+        written in one session, without the team, and are checked against the references with tools/check.sh and ~10k
+        fuzz inputs per part.
+      </p>
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>File</th>
+              <th className="num">Reference</th>
+              <th className="num">Ours</th>
+              <th className="num">Size</th>
+              <th className="num">Board #1</th>
+            </tr>
+          </thead>
+          <tbody>
+            {day4.map((s) => (
+              <tr key={s.file}>
+                <td>{s.label} <span className="muted mono">{s.file}</span></td>
+                <td className="num">{s.reference} µs</td>
+                <td className="num">{s.ours} µs</td>
+                <td className="num">{s.size} B</td>
+                <td className="num">{s.leader} µs</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <Alert tone="warning" title="Local numbers, not the board's" className="callout">
+        Reference and ours are from the board's runner built on a Mac; board #1 is another solver's time on the board,
+        which reads several times higher. The builds haven't been submitted or timed on the x86 grader yet.
+      </Alert>
+      <div className="grid">
+        {day4Levers.map((l) => (
+          <Card key={l.title}>
+            <CardHeader>
+              <CardMeta><CardCode>{l.file}</CardCode></CardMeta>
+              <CardTitle>{l.title}</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <CardDescription>{l.body}</CardDescription>
             </CardContent>
           </Card>
         ))}

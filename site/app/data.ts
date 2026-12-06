@@ -66,6 +66,15 @@ export const standings = [
   { file: "d3p2", label: "Day 3 · part 2", ours: 202.57, size: 4795, next: 429.39 },
 ] as const;
 
+/**
+ * Day 4 (PR #12): the local Wasmtime runner on Apple Silicon, median of 20 rounds (µs).
+ * Not submitted yet; `leader` is the board's #1 when the build was made (another solver).
+ */
+export const day4 = [
+  { file: "d4p1", label: "Day 4 · part 1", reference: 904, ours: 39.8, size: 1908, leader: 150.06 },
+  { file: "d4p2", label: "Day 4 · part 2", reference: 4379, ours: 28.4, size: 3125, leader: 154.85 },
+] as const;
+
 /** Round 2 tasks: the claude/d1-board team (D, G) and one helper each for d1p2, d2p1 and d3p2 (P). */
 export const round2Tasks: Task[] = [
   { id: "D01", title: "x86 cost ladder", outcome: "research", note: "Minimal wat modules on x86: fd_write ~10 µs, each fresh 4 KiB page ~1.5–2 µs, a data segment ~7–9 µs, memory.grow ~3–4 µs, an extra fd_read ~0–0.5 µs." },

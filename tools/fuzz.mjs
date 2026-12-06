@@ -23,7 +23,7 @@ if (!globalThis.gc) {
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const [D, P] = process.argv.slice(2, 4).map(Number);
 const N = Number(process.argv[4] ?? 2000), seed = Number(process.argv[5] ?? 1);
-if (![1, 2, 3].includes(D) || ![1, 2].includes(P) || !(N >= 0)) {
+if (![1, 2, 3, 4].includes(D) || ![1, 2].includes(P) || !(N >= 0)) {
   console.error("usage: node tools/fuzz.mjs <day> <part> [N=2000] [seed=1]");
   process.exit(2);
 }
@@ -150,6 +150,40 @@ const gen = {
     random() {
       const w = pick([1, 2, 3, 5, 8, 9, 15, 16, 17, int(1, 70)]), h = pick([1, 2, 3, 5, 8, int(1, 70)]);
       return lines(grid(w, h, pick([0, 0.05, 0.1, 0.3, 0.5, 0.9, 1])));
+    },
+  },
+  4: {
+    edges() {
+      const bar = (n, p, alpha = "roygbv") => Array.from({ length: n }, () => (rnd() < p ? "?" : pick(alpha))).join("");
+      // A random pattern of period w, repeated to n with '?' holes.
+      const periodic = (w, n, p) => { const pat = bar(w, 0); return Array.from({ length: n }, (_, i) => (rnd() < p ? "?" : pat[i % w])).join(""); };
+      const split = (s, lo, hi) => { const ls = []; for (let i = 0; i < s.length;) { const k = int(lo, hi); ls.push(s.slice(i, i + k)); i += k; } return ls; };
+      return [["empty", ""], ["newline only", "\n"], ["blank line between", "rg\n\nb\n"], ["one '?'", "?"],
+        ["CR only line", "\r\n"], ["CR CR LF", "r\r\r\ng\n"], ["trailing CR, no LF", "rgr\r"], ["lone CR mid-line", "r\rg\r\n"],
+        ["all '?'", "????????\n".repeat(100)],
+        ["like the real input", lines(split(periodic(1965, 20000, 0.66), 6, 8))],
+        ["like the real input, CRLF", lines(split(periodic(1965, 20000, 0.66), 6, 8), true)],
+        ["long lines", lines(split(periodic(300, 30000, 0.5), 1, 200))],
+        ["one 100k line", periodic(5000, 100000, 0.7) + "\n"],
+        ["question chains", lines(split(periodic(37, 5000, 0.95), 1, 9))]];
+    },
+    random() {
+      const alpha = shuffle([..."roygbv"]).slice(0, int(1, 6)).join("");
+      const p = pick([0, 0.2, 0.5, 0.66, 0.8, 0.95, 1]);
+      const sym = () => (rnd() < p ? "?" : pick(alpha));
+      let s;
+      if (rnd() < 0.5) {
+        const n = pick([0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 33, int(0, 3000)]);
+        s = Array.from({ length: n }, sym).join("");
+      } else {
+        const w = pick([1, 2, 3, 5, 8, 15, 16, 17, int(1, 200)]), n = int(w, 4000);
+        const pat = Array.from({ length: w }, () => pick(alpha));
+        const noise = rnd() < 0.5 ? 0 : 0.002;
+        s = Array.from({ length: n }, (_, i) => (rnd() < p ? "?" : rnd() < noise ? pick(alpha) : pat[i % w])).join("");
+      }
+      const ls = []; for (let i = 0; i < s.length;) { const k = pick([1, 2, 6, 7, 8, 9, 16, int(0, 40)]); ls.push(s.slice(i, i + k)); i += Math.max(k, 1); }
+      if (rnd() < 0.05) ls.splice(int(0, ls.length), 0, "");
+      return lines(ls);
     },
   },
 }[D];
