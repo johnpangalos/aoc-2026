@@ -19,8 +19,10 @@ mod aoc;
 // adds usize::MAX (the reference's starting minimum), wrapping as the
 // 64-bit reference does in release builds.
 //
-// Lines of up to 8 bytes (all of the real input's) take a branch-free path
-// on one u64; longer ones the general one of part 2.
+// While every line is at most 8 bytes long (all of the real input's), each
+// read goes through `chunk`, 64 bytes at a time with no per-line work at
+// all. A longer line sends the rest of the input down the general per-line
+// path (`lines`, as in part 2).
 
 const Q: u8 = b'?';
 const ONES: u64 = 0x0101_0101_0101_0101;
@@ -262,30 +264,255 @@ unsafe fn lines(buf: *const u8, n: usize, ring: *mut u8, total: &mut u64) -> usi
     c
 }
 
+
+// ---- 64 bytes at a time, for lines of at most 8 bytes.
+//
+// Windows of 64 bytes, 55 apart: each counts the lines whose '\n' falls in
+// its last 55 bytes (the first window: all 64), so a line of at most 8
+// bytes (9 with a '\r') lies wholly in the window that counts it. A '\n'
+// after 9 bytes with no '\n' ends a longer line: the whole read then goes
+// down the general path instead.
+//
+// Bit i of a mask is byte i of the window. With LF the '\n' and S the line
+// starts (one past each '\n', and bit 0), the interior I = LF - S has the
+// bits of every line's bytes ('\r' included): per line, 2^e - 2^s is bits
+// s..e-1. Adding any F with F within I carries into a line's '\n' bit iff
+// F has a bit in that line, so (I + F) & LF flags, at each '\n', the lines
+// F hits.
+//
+// c_d marks the bytes i holding a colour whose line also holds a different
+// colour at i + d. Period w fails a line iff some c_d, d a multiple of w
+// below the line's length, hits it: F_w = c_w | c_2w | ... For a line of
+// at most 8 bytes, d < 8 and w = len always fits, so its period is
+// 1 + (the number of t in 1..=7 with every w <= t failing). Failing w
+// implies failing its divisors, which shortens those ANDs.
+
+// Bits for the 64 bytes at p equal to c.
+#[cfg(target_arch = "wasm32")]
+#[target_feature(enable = "simd128")]
+#[inline]
+unsafe fn eqb(p: *const u8, c: u8) -> u64 {
+    use core::arch::wasm32::*;
+    let m = |k: usize| {
+        let v = unsafe { v128_load(p.add(16 * k).cast()) };
+        u8x16_bitmask(u8x16_eq(v, u8x16_splat(c))) as u64
+    };
+    m(0) | m(1) << 16 | m(2) << 32 | m(3) << 48
+}
+
+// Bits for the bytes p[i], i < 64, equal to p[i + d], d in 1..=7. The
+// shifted vectors are cut from the aligned ones (pure shuffles, no loads),
+// so Cranelift computes each next to its use instead of keeping 28 loads
+// alive across the block.
+#[cfg(target_arch = "wasm32")]
+#[target_feature(enable = "simd128")]
+#[inline]
+unsafe fn eqs(p: *const u8, d: usize) -> u64 {
+    use core::arch::wasm32::*;
+    let v: [v128; 5] = core::array::from_fn(|k| unsafe { v128_load(p.add(16 * k).cast()) });
+    macro_rules! sh {
+        ($a:expr, $b:expr, $($i:literal)*) => { i8x16_shuffle::<$($i),*>($a, $b) };
+    }
+    let m = |k: usize| {
+        let (a, b) = (v[k], v[k + 1]);
+        let s = match d {
+            1 => sh!(a, b, 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16),
+            2 => sh!(a, b, 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17),
+            3 => sh!(a, b, 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18),
+            4 => sh!(a, b, 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19),
+            5 => sh!(a, b, 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20),
+            6 => sh!(a, b, 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21),
+            _ => sh!(a, b, 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22),
+        };
+        u8x16_bitmask(u8x16_eq(a, s)) as u64
+    };
+    m(0) | m(1) << 16 | m(2) << 32 | m(3) << 48
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+unsafe fn eqb(p: *const u8, c: u8) -> u64 {
+    (0..64).fold(0, |m, i| m | ((unsafe { *p.add(i) } == c) as u64) << i)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+unsafe fn eqs(p: *const u8, d: usize) -> u64 {
+    (0..64).fold(0, |m, i| m | ((unsafe { *p.add(i) == *p.add(i + d) }) as u64) << i)
+}
+
+// How far past the data `chunk` reads; those bytes must be '?'.
+const PAD: usize = 80;
+
+// Adds what the complete lines of buf[..n] add to the total, unless one of
+// them is over 8 bytes: then it returns false (total is then partly
+// summed). buf starts at a line start.
+//
+// SAFETY: buf[..n + PAD] readable, buf[n..n + PAD] all '?'.
+#[cfg_attr(target_arch = "wasm32", target_feature(enable = "simd128"))]
+#[inline(always)]
+unsafe fn chunk(buf: *const u8, n: usize, total: &mut u64) -> bool {
+    let (mut sum, mut empty, mut long) = (0u64, 0u64, 0u64);
+    // The '\n' this window counts.
+    let mut cm = !0u64;
+    let mut base = 0;
+    loop {
+        // SAFETY: base < n, so p[..80] is within buf[..n + PAD].
+        let p = unsafe { buf.add(base) };
+        let (lf, cr, q) = unsafe { (eqb(p, b'\n'), eqb(p, b'\r'), eqb(p, Q)) };
+        // A '\r' right before a '\n' is no colour (str::lines drops it).
+        let crs = cr & lf >> 1;
+        let s = lf << 1 | 1;
+        let i = lf.wrapping_sub(s);
+        let lfc = lf & cm;
+        // A '\n' after 9 bytes with no '\n' ends a long line.
+        let a = !lf << 1;
+        let mut r = a & a << 1;
+        r &= r << 2;
+        r &= r << 4;
+        long |= r & a << 8 & lfc;
+        // Colours, and those in lines.
+        let kn = !(q | crs);
+        let k = i & kn;
+        // v: no '\n' in (i, i + d].
+        let mut v = !0u64;
+        let mut c = [0u64; 8];
+        macro_rules! clash {
+            ($($d:literal)*) => {$(
+                v &= !(lf >> $d);
+                c[$d] = k & kn >> $d & v & !unsafe { eqs(p, $d) };
+            )*};
+        }
+        clash!(1 2 3 4 5 6 7);
+        let f = [c[1] | c[2] | c[3] | c[4] | c[5] | c[6] | c[7], c[2] | c[4] | c[6], c[3] | c[6], c[4], c[5], c[6], c[7]];
+        let h = f.map(|f| i.wrapping_add(f) & lfc);
+        // Lines failing every w <= t, for t = 1..=7 (h[w - 1] for w).
+        let g3 = h[1] & h[2];
+        let g4 = h[2] & h[3];
+        let g6 = h[3] & h[4] & h[5];
+        let g = [h[0], h[1], g3, g4, g4 & h[4], g6, g6 & h[6]];
+        sum += g.iter().fold(lfc.count_ones(), |a, x| a + x.count_ones()) as u64;
+        empty += (lfc & (s | (s & crs) << 1)).count_ones() as u64;
+        base += 55;
+        cm = !0 << 9;
+        if base + 9 >= n {
+            break;
+        }
+    }
+    // An empty line, counted 1, adds usize::MAX instead.
+    *total = total.wrapping_add(sum).wrapping_add(empty.wrapping_mul(u64::MAX - 1));
+    long == 0
+}
+
+// Where the unfinished line at the end of buf[..n] starts: one past the
+// last '\n', or 0.
+//
+// SAFETY: buf[..n] readable.
+#[inline]
+unsafe fn last_start(buf: *const u8, n: usize) -> usize {
+    let mut m = n;
+    while m > 0 && unsafe { *buf.add(m - 1) } != b'\n' {
+        m -= 1;
+    }
+    m
+}
+
+// Reads stdin through `read` (fd_read-like: fills up to len bytes at p,
+// returns how many, 0 at the end) into buf, up to PIECE bytes at a time,
+// and sums with `chunk` while the lines stay short. At the first long line
+// it hands what it holds (buf[..n], from a line start) and the total so far
+// to `rest`, which finishes on the general path.
+//
+// SAFETY: buf[..8 + PIECE + PAD] writable; `read` writes only within the
+// range it is given and returns at most len.
+#[cfg_attr(target_arch = "wasm32", target_feature(enable = "simd128"))]
+#[inline]
+unsafe fn solve(
+    buf: *mut u8,
+    mut read: impl FnMut(*mut u8, usize) -> usize,
+    rest: impl FnOnce(*const u8, usize, u64) -> u64,
+) -> u64 {
+    let (mut keep, mut total) = (0, 0u64);
+    loop {
+        // While `chunk` succeeds, the unfinished line kept is under 9
+        // bytes (it would be long otherwise).
+        let got = read(unsafe { buf.add(keep) }, PIECE);
+        if got == 0 {
+            break;
+        }
+        let n = keep + got;
+        // SAFETY: n <= 8 + PIECE, so the pad fits.
+        unsafe { buf.add(n).write_bytes(Q, PAD) };
+        let before = total;
+        let m = unsafe { last_start(buf, n) };
+        // The line left unfinished is kept for the next read, if short.
+        if !unsafe { chunk(buf, n, &mut total) } || n - m > 8 {
+            return rest(buf, n, before);
+        }
+        keep = n - m;
+        // SAFETY: keep < 9; copy handles the overlap.
+        unsafe { core::ptr::copy(buf.add(m), buf, keep) };
+    }
+    if keep > 0 {
+        // The last line, with no '\n' (so a '\r' ending it stays).
+        // SAFETY: buf[..8] is within buf.
+        total = total.wrapping_add(short_period(unsafe { buf.cast::<u64>().read_unaligned() }, keep));
+    }
+    total
+}
+
+// Bytes per read: the buffer less the kept line (under 9 bytes) and the pad.
+#[cfg(target_os = "wasi")]
+const PIECE: usize = wasi::BUF - 8 - PAD;
+#[cfg(not(target_os = "wasi"))]
+const PIECE: usize = 4096 - 36 - 8 - PAD;
+
+// The general path over buf[..n] (from a line start, every line ending in
+// '\n' but maybe the last), added to total.
+//
+// SAFETY: buf[..n + SLACK] readable; ring[..n.max(B)] writable, disjoint.
+#[cfg_attr(target_arch = "wasm32", target_feature(enable = "simd128"))]
+unsafe fn general(buf: *const u8, n: usize, ring: *mut u8, mut total: u64) -> u64 {
+    let c = unsafe { lines(buf, n, ring, &mut total) };
+    if c < n {
+        total = total.wrapping_add(unsafe { line(buf, c, n, ring) });
+    }
+    total
+}
+
 #[cfg(not(target_os = "wasi"))]
 fn main() {
     let input = aoc::input();
-    // Like the wasm reads: pieces of up to 4000 bytes after the carried
-    // part of a line, so lines get split between reads.
-    let mut buf = vec![0u8; input.len() + SLACK + 8];
-    let mut ring = vec![0u8; input.len() + B];
-    let (mut keep, mut total) = (0, 0u64);
-    for chunk in input.chunks(4000) {
-        buf[keep..keep + chunk.len()].copy_from_slice(chunk);
-        let n = keep + chunk.len();
-        let c = unsafe { lines(buf.as_ptr(), n, ring.as_mut_ptr(), &mut total) };
-        buf.copy_within(c..n, 0);
-        keep = n - c;
-    }
-    if keep > 0 {
-        total = total.wrapping_add(unsafe { line(buf.as_ptr(), 0, keep, ring.as_mut_ptr()) });
-    }
+    // Reads of uneven sizes, so lines and "\r\n" get split between them.
+    const SIZES: [usize; 8] = [PIECE, 1, 7, 100, 64, 63, 65, 3000];
+    let pos = core::cell::Cell::new(0);
+    let mut k = 0;
+    let mut buf = vec![0u8; 8 + PIECE + PAD];
+    let total = unsafe {
+        solve(
+            buf.as_mut_ptr(),
+            |p, len| {
+                let n = len.min(SIZES[k % SIZES.len()]).min(input.len() - pos.get());
+                k += 1;
+                core::ptr::copy_nonoverlapping(input[pos.get()..].as_ptr(), p, n);
+                pos.set(pos.get() + n);
+                n
+            },
+            |b, n, total| {
+                // b[..n], then the rest of the input, then the ring.
+                let mut big: Vec<u8> = core::slice::from_raw_parts(b, n).to_vec();
+                big.extend_from_slice(&input[pos.get()..]);
+                let len = big.len();
+                big.resize(len + SLACK + 8, 0);
+                let mut ring = vec![0u8; len + B];
+                general(big.as_ptr(), len, ring.as_mut_ptr(), total)
+            },
+        )
+    };
     aoc::answer(total);
 }
 
 #[cfg(target_os = "wasi")]
 mod wasi {
-    use super::{B, SLACK, line, lines};
+    use super::{B, SLACK, general, solve};
     use core::arch::wasm32::*;
 
     #[repr(C)]
@@ -300,27 +527,31 @@ mod wasi {
         fn fd_write(fd: u32, iovs: *const Iovec, iovs_len: usize, nwritten: *mut usize) -> u16;
     }
 
+    unsafe extern "C" {
+        // Set by wasm-ld: the end of the statics (and the stack below them).
+        static __heap_base: u8;
+    }
+
     // The board caps input at 1 MiB; anything longer traps.
     const CAP: usize = 1 << 20;
+    const PAGE: usize = 65536;
 
-    // Bytes per read: with the carried part of a line (normally under 10
-    // bytes) and the SLACK the line scan reads past the data, a read stays
-    // in State's first 4 KiB page.
-    const READ: usize = 4096 - core::mem::offset_of!(State, buf) - 16 - SLACK;
+    // The read buffer: the rest of State's page.
+    pub const BUF: usize = 4096 - 36;
 
-    // All mutable state in one static, page-aligned: the I/O fields, then
-    // the read buffer (which only a line longer than a read outgrows), then
-    // room for a long line's ring. Fresh memory is zero: no data segment.
+    // All mutable state in one page-aligned static, the read buffer last:
+    // a normal run touches this one 4 KiB page. Fresh memory is zero: no
+    // data segment.
     #[repr(C, align(4096))]
     struct State {
         iov: Iovec,
         nio: usize,
         // The answer's digits: u64::MAX has 20, plus the newline.
         out: [u8; 24],
-        buf: [u8; 2 * CAP + 2 * SLACK + 4 * B],
+        buf: [u8; BUF],
     }
-    static mut ST: State =
-        State { iov: Iovec { buf: core::ptr::null(), len: 0 }, nio: 0, out: [0; 24], buf: [0; 2 * CAP + 2 * SLACK + 4 * B] };
+    const _: () = assert!(core::mem::size_of::<State>() == 4096);
+    static mut ST: State = State { iov: Iovec { buf: core::ptr::null(), len: 0 }, nio: 0, out: [0; 24], buf: [0; BUF] };
 
     // One fd_read/fd_write of `len` bytes at `buf` on `fd`; returns how many
     // bytes it moved. Any error traps.
@@ -342,6 +573,49 @@ mod wasi {
             }
             *nio
         }
+    }
+
+    // Grows memory until its first `end` bytes exist.
+    fn reach(end: usize) {
+        let have = memory_size(0) * PAGE;
+        if end > have && memory_grow(0, (end - have).div_ceil(PAGE)) == usize::MAX {
+            unreachable();
+        }
+    }
+
+    // The long-line path: buf[..n] and the rest of the input go past the
+    // statics (memory grown as it fills), then the general solve. Rare, so
+    // it may touch pages freely.
+    #[inline(never)]
+    fn rest(buf: *const u8, n: usize, total: u64) -> u64 {
+        // Nothing lives from __heap_base on: the pointer is made from the
+        // plain address (exposed provenance), as for any memory Rust didn't
+        // allocate.
+        let base = (&raw const __heap_base).expose_provenance();
+        let big: *mut u8 = core::ptr::with_exposed_provenance_mut(base);
+        reach(base + n);
+        // SAFETY: big[..n] exists now and is no static; buf is ST.buf.
+        unsafe { core::ptr::copy_nonoverlapping(buf, big, n) };
+        let mut len = n;
+        loop {
+            if len > CAP {
+                unreachable();
+            }
+            reach(base + len + 1);
+            let room = memory_size(0) * PAGE - (base + len);
+            // SAFETY: big[len..len + room] is inside memory, past the statics.
+            let got = syscall(fd_read, 0, unsafe { big.add(len) }, room.min(CAP + 1 - len));
+            if got == 0 {
+                break;
+            }
+            len += got;
+        }
+        // The ring past the scan's reads; a line is at most len bytes.
+        let ring = (len + SLACK + B) & !(B - 1);
+        reach(base + ring + len + B);
+        // SAFETY: big[..len + SLACK] and big[ring..ring + len + B] exist,
+        // disjoint.
+        unsafe { general(big, len, big.add(ring), total) }
     }
 
     fn answer(mut n: u64) {
@@ -381,31 +655,19 @@ mod wasi {
     #[target_feature(enable = "simd128")]
     extern "C" fn _start() {
         let buf = unsafe { &raw mut ST.buf }.cast::<u8>();
-        let (mut keep, mut total, mut read) = (0, 0u64, 0);
-        loop {
-            // SAFETY: keep <= read <= CAP, so the read (at most READ bytes)
-            // fits, with SLACK past it for the line scan.
-            let n = syscall(fd_read, 0, unsafe { buf.add(keep) }, READ);
-            if n == 0 {
-                break;
-            }
-            read += n;
-            if n > READ || read > CAP {
-                unreachable();
-            }
-            let n = keep + n;
-            // SAFETY: buf[..n] was just written (the part kept, earlier);
-            // the ring starts past the scan's reads and, as a line is at
-            // most n bytes, ends within buf: n + SLACK + B + n + B fits.
-            let c = unsafe { lines(buf, n, buf.add((n + SLACK + B) & !(B - 1)), &mut total) };
-            // The unfinished line moves to the front; it is n - c bytes.
-            unsafe { core::ptr::copy(buf.add(c), buf, n - c) };
-            keep = n - c;
-        }
-        if keep > 0 {
-            // SAFETY: as above, with n = keep.
-            total = total.wrapping_add(unsafe { line(buf, 0, keep, buf.add((keep + SLACK + B) & !(B - 1))) });
-        }
+        let total = unsafe {
+            solve(
+                buf,
+                |p, len| {
+                    let n = syscall(fd_read, 0, p, len);
+                    if n > len {
+                        unreachable();
+                    }
+                    n
+                },
+                rest,
+            )
+        };
         answer(total);
     }
 }
@@ -414,20 +676,15 @@ mod wasi {
 mod tests {
     use super::*;
 
-    fn solve(input: &[u8]) -> u64 {
+    fn solve_all(input: &[u8]) -> u64 {
         let mut buf = input.to_vec();
         buf.resize(input.len() + SLACK + 8, 0);
         let mut ring = vec![0; input.len() + B];
-        let mut total = 0;
-        let c = unsafe { lines(buf.as_ptr(), input.len(), ring.as_mut_ptr(), &mut total) };
-        if c < input.len() {
-            total += unsafe { line(buf.as_ptr(), c, input.len(), ring.as_mut_ptr()) };
-        }
-        total
+        unsafe { general(buf.as_ptr(), input.len(), ring.as_mut_ptr(), 0) }
     }
 
     #[test]
     fn example_1() {
-        assert_eq!(solve(include_bytes!("example.txt")), 16);
+        assert_eq!(solve_all(include_bytes!("example.txt")), 16);
     }
 }
