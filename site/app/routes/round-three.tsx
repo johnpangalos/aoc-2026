@@ -163,7 +163,7 @@ export default function RoundThree() {
         </ul>
       </div>
       <p className="prose muted">
-        Code: <Link external href="https://github.com/johnpangalos/aoc-2026">johnpangalos/aoc-2026</Link>.
+        Code: <Link external href="https://github.com/johnpangalos/aoc-2026/pull/13">PR #13</Link>.
       </p>
     </article>
   );
