@@ -90,3 +90,22 @@ export const round2Tasks: Task[] = [
   { id: "P21", title: "d2p1 at the I/O floor", outcome: "merged", note: "One page, one fd_read (only line 1 counts), SIMD lap count: within 0.15 µs of a read+write module." },
   { id: "P32", title: "d3p2 bit grids", outcome: "merged", note: "Rows, columns and both diagonals as bits; each walk step is a popcount of three ANDs. 0.40–0.45× the old build." },
 ];
+
+/**
+ * Round 3: run-my-wasm on one dedicated x86-64 VPS (Wasmtime 51, Cranelift AOT), 2026-12-07.
+ * Best verified exec time per part (µs); `ours` is null where we haven't submitted.
+ */
+export const round3 = [
+  { file: "d1p1", label: "Day 1 · part 1", ours: 23.2, size: 8465, rival: 23.87 },
+  { file: "d1p2", label: "Day 1 · part 2", ours: 22.84, size: 8654, rival: 24.37 },
+  { file: "d2p1", label: "Day 2 · part 1", ours: 17.89, size: 1399, rival: 17.33 },
+  { file: "d2p2", label: "Day 2 · part 2", ours: 18.01, size: 1258, rival: 17.7 },
+  { file: "d3p1", label: "Day 3 · part 1", ours: 50.34, size: 3248, rival: 65.45 },
+  { file: "d3p2", label: "Day 3 · part 2", ours: 205.66, size: 18851, rival: 229.97 },
+  { file: "d4p1", label: "Day 4 · part 1", ours: 40.48, size: 4286, rival: 93.2 },
+  { file: "d4p2", label: "Day 4 · part 2", ours: 40.31, size: 4436, rival: 72.66 },
+  { file: "d5p1", label: "Day 5 · part 1", ours: 20.76, size: 24281, rival: 20.98 },
+  { file: "d5p2", label: "Day 5 · part 2", ours: null, size: null, rival: 94.09 },
+  { file: "d6p1", label: "Day 6 · part 1", ours: 72.05, size: 8189, rival: 108.48 },
+  { file: "d6p2", label: "Day 6 · part 2", ours: null, size: null, rival: 115.93 },
+] as const;
