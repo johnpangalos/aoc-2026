@@ -291,7 +291,91 @@ const gen = {
       },
     };
   })(),
-}[D];
+  // Day 6 part 2: s x s grids (s >= 30, so lights 1-3 can sit on their
+  // anchors (47,30), (29,59), (56,35)) in a random one of the 8
+  // orientations, light 2026 anywhere else. Emitted as in part 1's block.
+  "6.2": (() => {
+    const A = [[47, 30], [29, 59], [56, 35]], SPECIAL = [1, 2, 3, 2026];
+    // Orientation [swap, fx, fy] (grid offset -> frame offset), undone.
+    const unturn = ([sw, fx, fy], [u, v]) => (sw ? [fy * v, fx * u] : [fx * u, fy * v]);
+    const ORIENTS = [false, true].flatMap((sw) => [1, -1].flatMap((fx) => [1, -1].map((fy) => [sw, fx, fy])));
+    // n distinct IDs from 0..span, none of `not`.
+    const distinct = (n, span, not = SPECIAL) => {
+      const no = new Set(not);
+      if (span < 4 * n + 8) return shuffle(Array.from({ length: span + 1 }, (_, i) => i).filter((i) => !no.has(i))).slice(0, n);
+      const set = new Set(); while (set.size < n) { const v = int(0, span); if (!no.has(v)) set.add(v); } return shuffle([...set]);
+    };
+    // Row-major IDs for an s x s grid: lights 1-3 where orientation o puts
+    // them on their anchors (light 1 at g1, default random where they fit),
+    // 2026 at cell `at` (default random), the rest from `pool` or 0..span.
+    const layout = (s, { o = pick(ORIENTS), span = s * s * int(1, 3) + 4, g1, at, pool } = {}) => {
+      const rel = A.map((a) => unturn(o, [a[0] - A[0][0], a[1] - A[0][1]]));
+      const lo = [0, 1].map((k) => -Math.min(...rel.map((r) => r[k])));
+      const hi = [0, 1].map((k) => s - 1 - Math.max(...rel.map((r) => r[k])));
+      g1 ??= [int(lo[0], hi[0]), int(lo[1], hi[1])];
+      const cells = rel.map((r) => (g1[1] + r[1]) * s + g1[0] + r[0]);
+      if (at === undefined || cells.includes(at)) do at = int(0, s * s - 1); while (cells.includes(at));
+      cells.push(at);
+      const rest = pool ?? distinct(s * s - 4, span);
+      let k = 0;
+      return Array.from({ length: s * s }, (_, c) => (cells.includes(c) ? SPECIAL[cells.indexOf(c)] : rest[k++]));
+    };
+    const grid = (s, ids, { pBoth = 0, pSplit = 0, pZero = 0, crlf, trail } = {}) => {
+      const lists = ids.map(() => []);
+      const link = (a, b) => {
+        const side = rnd() < pBoth ? 2 : int(0, 1);
+        if (side !== 1) lists[a].push(b);
+        if (side !== 0) lists[b].push(a);
+      };
+      for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
+        if (x + 1 < s) link(y * s + x, y * s + x + 1);
+        if (y + 1 < s) link(y * s + x, (y + 1) * s + x);
+      }
+      const id = (i) => (rnd() < pZero ? "0".repeat(int(1, 9)) : "") + ids[i];
+      const ls = [];
+      lists.forEach((l, i) => {
+        if (!l.length) return;
+        shuffle(l);
+        const cut = l.length > 1 && rnd() < pSplit ? int(1, l.length - 1) : l.length;
+        for (const part of [l.slice(0, cut), l.slice(cut)]) if (part.length) ls.push(`${id(i)}-${part.map(id).join(",")}`);
+      });
+      return lines(shuffle(ls), crlf, trail);
+    };
+    // Like the real input: IDs 1..1680 and 2026.
+    const real = (o, opts = {}) => layout(41, { o, pool: shuffle(Array.from({ length: 1677 }, (_, i) => i + 4)), ...opts });
+    const corners = (s) => [0, s - 1, s * (s - 1), s * s - 1];
+    return {
+      edges() {
+        const moved = real(ORIENTS[0]); const i2 = moved.indexOf(2), j = (i2 + 1) % moved.length; [moved[i2], moved[j]] = [moved[j], moved[i2]];
+        return [["empty", ""], ["newline only", "\n"], ["3x3", grid(3, distinct(9, 9, []))],
+          ...ORIENTS.map((o) => [`41x41 like the real input, orientation ${o}`, grid(41, real(o), { trail: true })]),
+          ["like the real input, CRLF, no final newline", grid(41, real(), { crlf: true, trail: false })],
+          ["every connection twice, lists split", grid(41, real(), { pBoth: 1, pSplit: 0.5 })],
+          ...corners(41).map((c) => [`2026 at a corner (cell ${c})`, grid(41, real(undefined, { at: c }))]),
+          ...ORIENTS.map((o) => [`30x30 (smallest), orientation ${o}`, grid(30, layout(30, { o }))]),
+          ["31x31, lights 1 and 2 on the boundary", grid(31, layout(31, { o: [true, 1, 1], g1: [0, 18] }))],
+          ["light 2 off its anchor", grid(41, moved)],
+          ["no light 2026", grid(41, layout(41).map((v) => (v === 2026 ? 9999 : v)))],
+          ["IDs up to 65534", grid(61, layout(61, { span: 65534 }))],
+          ["one 65535", grid(41, real().map((v) => (v === 77 ? 65535 : v)))],
+          ["u32::MAX", grid(45, layout(45).map((v) => (v === 100 ? 4294967295 : v)))],
+          ["8-character IDs", grid(41, real(), { pZero: 0.5 })],
+          ["201x201, IDs up to 65534", grid(201, layout(201, { span: 65534 }), { trail: true })],
+          ["141x141, large IDs", grid(141, layout(141, { span: 4294967295 }), { trail: true })]];
+      },
+      random() {
+        const s = pick([30, 31, 33, 41, 41, 45, int(30, 90)]), n = s * s;
+        const kind = pick(["dense", "dense", "gaps", "gaps", "wide", "huge"]);
+        const span = { dense: n + 3, gaps: n * int(2, 10), wide: 65534, huge: 4294967295 }[kind];
+        const r = rnd();
+        const ids = layout(s, { span, at: r < 0.1 ? pick(corners(s)) : r < 0.2 ? int(0, s - 1) : undefined });
+        // A few IDs past the fast path's range.
+        if (kind !== "huge" && rnd() < 0.15) for (let k = int(1, 3); k--;) { const c = int(0, n - 1); if (!SPECIAL.includes(ids[c])) ids[c] = int(65535, 70000) + k * 100000; }
+        return grid(s, ids, { pBoth: pick([0, 0, 0.1, 0.5, 1]), pSplit: pick([0, 0, 0.1]), pZero: pick([0, 0, 0, 0.05]) });
+      },
+    };
+  })(),
+}[D === 6 && P === 2 ? "6.2" : D];
 
 // Day 1: is the reference's answer decided by hash order (tie at 3rd place)?
 function tieAmbiguous(text) {
