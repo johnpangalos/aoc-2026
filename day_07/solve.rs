@@ -40,20 +40,19 @@ const NCAP: usize = 1536;
 const SLOTS: usize = 2048;
 // "between" records.
 const ECAP: usize = 2048;
-// Stored offsets stay below this (units of 1/2); parsed numbers below a
-// quarter of it.
+// Stored offsets stay below this (units of 1/2); the fast parser takes up
+// to 7 digits.
 const LIM: i64 = 1 << 30;
-const NUM_LIM: u64 = 1 << 28;
 
-// A name of 1 to 6 capitals as a key: base 27 (A = 1), most significant
-// letter first. The target's is a constant (TARGET itself never reaches
+// A name of 1 to 6 capitals as a key: 5 bits a letter (A = 1), the first
+// letter lowest. The target's is a constant (TARGET itself never reaches
 // the module's data).
 const fn key_of(s: &[u8]) -> u32 {
     let mut k = 0;
-    let mut i = 0;
-    while i < s.len() {
-        k = k * 27 + (s[i] - b'A') as u32 + 1;
-        i += 1;
+    let mut i = s.len();
+    while i > 0 {
+        i -= 1;
+        k = k << 5 | (s[i] & 31) as u32;
     }
     k
 }
@@ -65,11 +64,10 @@ fn decode(mut k: u32) -> ([u8; 8], usize) {
     let mut s = [0u8; 8];
     let mut l = 0;
     while k != 0 {
-        s[l] = b'A' + (k % 27) as u8 - 1;
-        k /= 27;
+        s[l] = b'A' - 1 + (k & 31) as u8;
+        k >>= 5;
         l += 1;
     }
-    s[..l].reverse();
     (s, l)
 }
 
@@ -341,19 +339,19 @@ unsafe fn enlist(r: usize, x: usize) {
     }
 }
 
-// A new record for 2Z = A + B, queued.
+// Record e (2Z = A + B, its nodes in r[]) over its roots, listed and
+// queued.
 #[inline(always)]
-fn between(z: usize, a: usize, b: usize) -> Result<(), Promote> {
-    let (rz, zx, zy) = find(z);
-    let (ra, ax, ay) = find(a);
-    let (rb, bx, by) = find(b);
+fn record(e: usize) -> Result<(), Promote> {
+    let [z, a, b] = unsafe { (*rec(e)).r };
+    let (rz, zx, zy) = find(z as usize);
+    let (ra, ax, ay) = find(a as usize);
+    let (rb, bx, by) = find(b as usize);
     let (kx, ky) = (ax + bx - 2 * zx, ay + by - 2 * zy);
-    let e = unsafe { NODES.ne };
-    if e == ECAP || !fits32(kx, ky) {
+    if !fits32(kx, ky) {
         return Err(Promote);
     }
     unsafe {
-        NODES.ne = e + 1;
         *rec(e) = Rec { r: [rz as u16, ra as u16, rb as u16], dead: 0, nx: [0; 3], q: 0, kx: kx as i32, ky: ky as i32 };
         enlist(rz, 4 * e);
         enlist(ra, 4 * e + 1);
@@ -459,12 +457,17 @@ fn evaluate(e: usize) -> Result<(), Promote> {
     Ok(())
 }
 
-// Evaluates queued records until none is left.
 #[inline(always)]
-fn drain() -> Result<(), Promote> {
+fn determined(t: usize) -> bool {
+    find(t).0 == find(0).0
+}
+
+// Evaluates queued records until none is left or t is placed.
+#[inline(always)]
+fn drain(t: usize) -> Result<(), Promote> {
     loop {
         let top = unsafe { NODES.wl };
-        if top == 0 {
+        if top == 0 || determined(t) {
             return Ok(());
         }
         let e = top - 1;
@@ -475,6 +478,15 @@ fn drain() -> Result<(), Promote> {
         }
         evaluate(e)?;
     }
+}
+
+// The records, once the input is read: built over the final roots, then
+// evaluated until the target is placed or nothing changes.
+fn records(t: usize) -> Result<(), Promote> {
+    for e in 0..unsafe { NODES.ne } {
+        record(e)?;
+    }
+    drain(t)
 }
 
 // ---- The fast parser. Every line handed to it ends in '\n', and at least
@@ -492,39 +504,54 @@ unsafe fn rd8(p: *const u8) -> u64 {
     unsafe { p.cast::<u64>().read_unaligned() }
 }
 
-// A name of 1 to 6 capitals: its key and the byte after it.
+const ONES: u64 = 0x0101_0101_0101_0101;
+const HIGH: u64 = ONES * 0x80;
+
+// How many bytes of a word, in memory order, have the high bit set in m
+// before the first that hasn't.
+#[inline(always)]
+fn run(m: u64) -> usize {
+    (!m & HIGH).trailing_zeros() as usize / 8
+}
+
+// The name at p, 1 to 6 capitals: its key and the byte after it. Eight
+// bytes at once: a byte is a capital iff b + 0x3f reaches 0x80, b + 0x25
+// doesn't, and b itself is below 0x80. (A carry out of a byte that is no
+// capital only reaches bytes after the run.)
 #[inline(always)]
 unsafe fn name(p: *const u8) -> Option<(u32, *const u8)> {
-    let mut k = 0u32;
-    let mut i = 0;
-    while i < 7 {
-        let d = unsafe { *p.add(i) }.wrapping_sub(b'A');
-        if d >= 26 {
-            break;
-        }
-        k = k.wrapping_mul(27).wrapping_add(d as u32 + 1);
-        i += 1;
+    let v = unsafe { rd8(p) };
+    let n = run(v.wrapping_add(ONES * 0x3f) & !v.wrapping_add(ONES * 0x25) & !v & HIGH);
+    if n == 0 || n > 6 {
+        return None;
     }
-    if i == 0 || i > 6 { None } else { Some((k, unsafe { p.add(i) })) }
+    // The letters' low 5 bits, packed: 8-bit lanes to 5, pairwise.
+    let w = v & ((1u64 << (8 * n)) - 1) & (ONES * 0x1f);
+    let w = (w & 0x00ff_00ff_00ff_00ff) | (w >> 8 & 0x00ff_00ff_00ff_00ff) << 5;
+    let w = (w & 0x0000_ffff_0000_ffff) | (w >> 16 & 0x0000_ffff_0000_ffff) << 10;
+    let k = (w & 0xffff_ffff) | (w >> 32) << 20;
+    Some((k as u32, unsafe { p.add(n) }))
 }
 
-// 1 to 9 digits, value under NUM_LIM.
+// 1 to 7 digits at p: the value and the byte after them. Eight bytes at
+// once: xor '0' leaves digits as 0..=9, and d < 10 iff neither d nor d +
+// 0x76 has the high bit. The digits are moved to the top (the zeros below
+// act as leading zeros) and combined pairwise.
 #[inline(always)]
 unsafe fn digits(p: *const u8) -> Option<(i64, *const u8)> {
-    let mut v = 0u64;
-    let mut i = 0;
-    while i < 10 {
-        let d = unsafe { *p.add(i) }.wrapping_sub(b'0');
-        if d >= 10 {
-            break;
-        }
-        v = v * 10 + d as u64;
-        i += 1;
+    let d = unsafe { rd8(p) } ^ (ONES * 0x30);
+    let n = run(!(d.wrapping_add(ONES * 0x76) | d) & HIGH);
+    if n == 0 || n > 7 {
+        return None;
     }
-    if i == 0 || i > 9 || v >= NUM_LIM { None } else { Some((v as i64, unsafe { p.add(i) })) }
+    let x = d << (64 - 8 * n);
+    let x = (x & 0x0f0f_0f0f_0f0f_0f0f).wrapping_mul(2561) >> 8;
+    let x = (x & 0x00ff_00ff_00ff_00ff).wrapping_mul(6_553_601) >> 16;
+    let x = (x & 0x0000_ffff_0000_ffff).wrapping_mul(42_949_672_960_001) >> 32;
+    Some((x as i64, unsafe { p.add(n) }))
 }
 
-// '-'? digits (sign required: '+' or '-' then digits), in halves.
+// '-'? digits (with `signed`: '+' or '-' then digits), in halves.
 #[inline(always)]
 unsafe fn number(p: *const u8, signed: bool) -> Option<(i64, *const u8)> {
     let c = unsafe { *p };
@@ -604,26 +631,30 @@ unsafe fn parse(p: *const u8) -> Option<(Stmt, *const u8)> {
     }
 }
 
-// Applies one parsed statement to the fast tables.
+// Applies one parsed statement to the fast tables. A "between" is only
+// stored (its nodes in r[]) until the input is read.
 #[inline(always)]
 fn apply(s: Stmt) -> Result<(), Promote> {
-    #[cfg(exp_parseonly)]
-    { if let Stmt::At(n, x, y) = s { unsafe { NODES._pad += n as usize + x as usize + y as usize } } return Ok(()); }
     match s {
-        Stmt::At(n, x, y) => union(intern(n)?, 0, x, y)?,
+        Stmt::At(n, x, y) => union(intern(n)?, 0, x, y),
         Stmt::From(n, x, y, m) => {
             let n = intern(n)?;
-            union(n, intern(m)?, x, y)?;
+            union(n, intern(m)?, x, y)
         }
         Stmt::Between(z, a, b) => {
             let (z, a, b) = (intern(z)?, intern(a)?, intern(b)?);
-            between(z, a, b)?;
+            let e = unsafe { NODES.ne };
+            if e == ECAP {
+                return Err(Promote);
+            }
+            unsafe {
+                NODES.ne = e + 1;
+                (*rec(e)).r = [z as u16, a as u16, b as u16];
+            }
+            Ok(())
         }
-        Stmt::Empty => return Ok(()),
+        Stmt::Empty => Ok(()),
     }
-    #[cfg(exp_nodrain)]
-    return Ok(());
-    drain()
 }
 
 // ---- The whole solve. `read` fills up to len bytes at p and returns how
@@ -669,17 +700,15 @@ unsafe fn solve(buf: *mut u8, cap: usize, mut read: impl FnMut(*mut u8, usize) -
             break;
         }
     }
-    #[cfg(any(exp_nodrain, exp_parseonly))]
-    return (0, 0);
     let t = lookup(TKEY);
     if t == 0 {
         panic!("no target");
     }
-    let (rt, tx, ty) = find(t);
-    let (ro, ox, oy) = find(0);
-    if rt != ro {
+    if !determined(t) && (records(t).is_err() || !determined(t)) {
         return general(&[], read);
     }
+    let (_, tx, ty) = find(t);
+    let (_, ox, oy) = find(0);
     let (x, y) = (tx - ox, ty - oy);
     if (x | y) & 1 != 0 {
         panic!("target not at integer coordinates");
