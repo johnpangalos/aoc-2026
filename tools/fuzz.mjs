@@ -23,7 +23,7 @@ if (!globalThis.gc) {
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const [D, P] = process.argv.slice(2, 4).map(Number);
 const N = Number(process.argv[4] ?? 2000), seed = Number(process.argv[5] ?? 1);
-if (![1, 2, 3, 4, 5, 6].includes(D) || ![1, 2].includes(P) || !(N >= 0)) {
+if (![1, 2, 3, 4, 5, 6, 8].includes(D) || ![1, 2].includes(P) || !(N >= 0)) {
   console.error("usage: node tools/fuzz.mjs <day> <part> [N=2000] [seed=1]");
   process.exit(2);
 }
@@ -288,6 +288,100 @@ const gen = {
         // A few IDs past the fast path's range.
         if (kind !== "huge" && rnd() < 0.15) for (let k = int(1, 3); k--;) ids[int(0, n - 1)] = int(65535, 70000) + k * 100000;
         return grid(s, ids, { pBoth: pick([0, 0, 0.1, 0.5, 1]), pSplit: pick([0, 0, 0.1]), pZero: pick([0, 0, 0, 0.05]) });
+      },
+    };
+  })(),
+  8: (() => {
+    // Seed, start and length lines. Part 1's reference builds the string,
+    // so its letters stay under ~4M; part 2 adds 10^14 to the start.
+    const SHIFT = P === 2 ? 10n ** 14n : 0n, U64 = 2n ** 64n - 1n;
+    const T = (n) => (n * (n + 1n)) / 2n;
+    const letters = (n, alpha = "abcdefghijklmnopqrstuvwxyz") => Array.from({ length: n }, () => pick(alpha)).join("");
+    const input = (seed, start, len, { crlf, trail, pad = false } = {}) => {
+      const sp = () => (pad && rnd() < 0.5 ? pick([" ", "  ", "\t", " \t", "\x0c"]) : "");
+      const ls = [`${sp()}Seed:${pick([" ", " ", "", "  ", "\t"])}${seed}${sp()}`,
+        `${sp()}Password start: ${start}${sp()}`, `${sp()}Password length: ${len}${sp()}`];
+      if (pad) for (let k = int(0, 3); k--;) ls.splice(int(0, ls.length), 0, pick(["", " ", "\t", "\r", " \x0c "]));
+      return lines(ls, crlf, trail);
+    };
+    // A start whose first letter is d letters past the start of step n's
+    // block (part 2: the shift taken off), or null if under 1.
+    const near = (L, n, d) => { const v = BigInt(L) + T(BigInt(n) - 1n) + 1n + BigInt(d) - SHIFT; return v >= 1n ? v : null; };
+    const big = (lo, hi) => lo + BigInt(Math.floor(rnd() * 2 ** 52)) * (hi - lo) / 2n ** 52n;
+    // A step number whose block lies in part 1's range or (part 2) past 10^14.
+    const stepN = () => P === 1 ? pick([1, 2, 3, 4, 5, int(6, 60), int(60, 2800)])
+      : pick([14142135, 14142136, int(14142136, 14200000), int(14142136, 2 ** 31), 6074000999]);
+    return {
+      edges() {
+        const ex = "Seed: abcde\nPassword start: 60\nPassword length: 8\n";
+        const real = "Seed: jshtfdmc\nPassword start: 1345\nPassword length: 16\n";
+        const cases = [["empty", ""], ["newline only", "\n"], ["example", ex], ["like the real input", real],
+          ["real, CRLF", real.replace(/\n/g, "\r\n")], ["real, no final newline", real.slice(0, -1)],
+          ["real, padded", "\n  \n Seed:   jshtfdmc \t\r\n\n\x0cPassword start:\t+0001345  \n\n\nPassword length: 016\r\n \n"],
+          ["exactly 64 bytes", "Seed: jshtfdmcab\nPassword start: 1345\nPassword length: 16\n     "],
+          ["63 bytes", "Seed: jshtfdmcab\nPassword start: 1345\nPassword length: 16\n    "],
+          ["65 bytes", "Seed: jshtfdmcab\nPassword start: 1345\nPassword length: 16\n      "],
+          ["64 bytes, no newline", "Seed: jshtfdmcabcdefgh\nPassword start: 1345\nPassword length: 16"],
+          ["value at byte 63", "Seed:                                    ab\nPassword start: 1\nPassword length:3"],
+          ["length 0", "Seed: abc\nPassword start: 5\nPassword length: 0\n"],
+          ["start 0", "Seed: abc\nPassword start: 0\nPassword length: 3\n"],
+          ["1-letter seed, 2 letters", "Seed: q\nPassword start: 1\nPassword length: 2\n"],
+          ["1-letter seed, 3 letters", "Seed: q\nPassword start: 1\nPassword length: 3\n"],
+          ["1-letter seed, letter 2", "Seed: q\nPassword start: 2\nPassword length: 1\n"],
+          ["empty seed, length 0", "Seed:\nPassword start: 1\nPassword length: 0\n"],
+          ["empty seed", "Seed:\nPassword start: 1\nPassword length: 1\n"],
+          ["2-letter seed", "Seed: zy\nPassword start: 1\nPassword length: 300\n"],
+          ["uppercase seed", "Seed: abC\nPassword start: 1\nPassword length: 3\n"],
+          ["seed with a space", "Seed: ab cd\nPassword start: 1\nPassword length: 3\n"],
+          ["seed with \\v", "Seed: abcd\x0b\nPassword start: 1\nPassword length: 3\n"],
+          ["seed with \\0", "Seed: ab\0cd\nPassword start: 1\nPassword length: 3\n"],
+          ["non-ASCII seed", "Seed: abçd\nPassword start: 1\nPassword length: 3\n"],
+          ["invalid UTF-8", Buffer.from([...Buffer.from("Seed: ab"), 0xff, ...Buffer.from("\nPassword start: 1\nPassword length: 3\n")])],
+          ["lowercase key", "seed: abc\nPassword start: 1\nPassword length: 3\n"],
+          ["space before colon", "Seed : abc\nPassword start: 1\nPassword length: 3\n"],
+          ["double space key", "Seed: abc\nPassword  start: 1\nPassword length: 3\n"],
+          ["swapped lines", "Seed: abc\nPassword length: 3\nPassword start: 1\n"],
+          ["missing line", "Seed: abc\nPassword start: 1\n"],
+          ["extra line", "Seed: abc\nPassword start: 1\nPassword length: 3\nx\n"],
+          ["two on a line", "Seed: abc Password start: 1\nPassword length: 3\n"],
+          ["negative", "Seed: abc\nPassword start: -1\nPassword length: 3\n"],
+          ["plus only", "Seed: abc\nPassword start: +\nPassword length: 3\n"],
+          ["empty number", "Seed: abc\nPassword start:\nPassword length: 3\n"],
+          ["number with a space", "Seed: abc\nPassword start: 1 2\nPassword length: 3\n"],
+          ["u64 max + 1", `Seed: abc\nPassword start: ${U64 + 1n}\nPassword length: 0\n`],
+          ["last letter past u64", `Seed: abcdefg\nPassword start: ${U64 - SHIFT - 8n}\nPassword length: 10\n`],
+          ["20-digit zeros", "Seed: abc\nPassword start: 00000000000000000000000000001\nPassword length: 2\n"],
+          ["long seed", input(letters(5000), 1n, 6000)],
+          ["1 MiB seed", input(letters(2 ** 20 - 64), P === 1 ? 2n ** 20n : 1n, 100)],
+          ["1 MiB of blank lines", "\n".repeat(2 ** 20 - 60) + real],
+          ["long password", input(letters(9), P === 1 ? 1000n : 12345n, 200000)]];
+        // Part 1's reference would build these strings (exabytes).
+        if (P === 2) cases.push(["u64 max start", `Seed: abc\nPassword start: ${U64 - SHIFT + 1n}\nPassword length: 0\n`],
+          ["last letter u64 max", `Seed: abcdefg\nPassword start: ${U64 - SHIFT - 9n}\nPassword length: 10\n`]);
+        for (const n of [1, 2, 3, 10, 11, 100, 2000, 14142135, 14142136, 6074000999]) {
+          for (const d of [-2, -1, 0, n - 1, n]) {
+            const st = near(8, n, d);
+            if (st !== null && (P === 2 || st < 4000000n)) cases.push([`step ${n} edge ${d}`, input("jshtfdmc", st, 3)]);
+          }
+        }
+        return cases;
+      },
+      random() {
+        const L = pick([0, 1, 2, 2, 3, 4, 5, 8, 8, 8, int(1, 30), int(30, 300), int(300, 3000)]);
+        const seed = letters(L, rnd() < 0.3 ? pick(["ab", "xyz", "q"]) : undefined);
+        const len = pick([0, 1, 2, 8, 16, 16, 16, int(1, 100), int(100, 3000)]);
+        let start;
+        const r = rnd();
+        if (r < 0.4) start = near(L, stepN(), int(-3, 3) + (rnd() < 0.5 ? 0 : int(0, 40)));
+        if (start == null) {
+          if (P === 1) start = BigInt(pick([1, int(1, 100), int(1, 5000), int(1, 2000000)]));
+          else start = r < 0.9 ? big(1n, 10n ** 15n) : big(1n, U64 - SHIFT - BigInt(len));
+        }
+        let text = input(seed, rnd() < 0.05 ? "+" + start : rnd() < 0.05 ? "00" + start : start, len,
+          { pad: rnd() < 0.2, crlf: rnd() < 0.15, trail: rnd() < 0.8 });
+        // Now and then, one byte changed: mostly inputs the reference rejects.
+        if (rnd() < 0.08 && text.length) { const i = int(0, text.length - 1); text = text.slice(0, i) + pick([" ", "\n", "a", "Z", "1", ":", "+", "\t"]) + text.slice(i + 1); }
+        return text;
       },
     };
   })(),

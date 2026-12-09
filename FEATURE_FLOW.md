@@ -199,6 +199,7 @@ module. x86 costs (D01 on the `claude/d1-board` team board, EPYC, 40 rounds):
   Smaller blocks (16/32 B) or a scalar parse cost 1-2.5 us; opt-level s used the shadow
   stack; a closure capturing references, passed into a `#[target_feature]` fn, or
   `black_box` in main, spills to the shadow stack (a fresh page, 2-6 us).
+- d8: a call returning a tuple over 8 bytes (sret) also uses the shadow stack: `global` in the wat.
 - d1p1/d1p2 since: byte counts (1000 B instead of 2000) leave a 3072-byte buffer in the
   same page, so an 8 KB input takes 3 reads + EOF instead of 4 + EOF (a data read is
   ~0.4 us locally; one page can't do fewer: two reads of 4 KB leave no room for any
