@@ -2,7 +2,7 @@
   "lsp": {
     "rust-analyzer": {
       "initialization_options": {
-        "linkedProjects": ["day_01/part_1.rs","day_01/part_2.rs","day_02/part_1.rs","day_02/part_2.rs","day_03/part_1.rs","day_03/part_2.rs"]
+        "linkedProjects": ["day_01/part_1.rs","day_01/part_1_opt.rs","day_01/part_2.rs","day_01/part_2_opt.rs","day_02/part_1.rs","day_02/part_1_opt.rs","day_02/part_2.rs","day_02/part_2_opt.rs","day_03/part_1.rs","day_03/part_1_opt.rs","day_03/part_2.rs","day_03/part_2_opt.rs","day_04/part_1.rs","day_04/part_1_opt.rs","day_04/part_2.rs","day_04/part_2_opt.rs","day_05/part_1.rs","day_05/part_1_opt.rs","day_06/part_1.rs","day_06/part_1_opt.rs","day_07/part_1.rs","day_07/part_2.rs","day_08/part_1.rs","day_08/part_2.rs","day_09/part_1.rs","day_09/part_2.rs"]
       }
     }
   }
