@@ -90,12 +90,13 @@ impl Dec {
         // u16 lanes of (prev, cur) moved up by 1 or 2, prev's top coming in.
         let sh1 = |a, b| i8x16_shuffle::<14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29>(a, b);
         let sh2 = |a, b| i8x16_shuffle::<12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27>(a, b);
-        let (mut d, mut h) = (0, 0);
-        for q in 0..4 {
+        // Written out four times (LLVM kept a loop, and Cranelift spills
+        // and reloads every vector constant at a loop's back edge).
+        let mut quarter = |q: usize| {
             let v = unsafe { v128_load(p.add(16 * q).cast()) };
             let m = i8x16_eq(v128_and(v, u8x16_splat(0x10)), u8x16_splat(0x10));
-            d |= (i8x16_bitmask(m) as u64) << (16 * q);
-            h |= (i8x16_bitmask(i8x16_eq(v, u8x16_splat(b'-'))) as u64) << (16 * q);
+            let d = (i8x16_bitmask(m) as u64) << (16 * q);
+            let h = (i8x16_bitmask(i8x16_eq(v, u8x16_splat(b'-'))) as u64) << (16 * q);
             let dv = v128_and(v128_and(v, u8x16_splat(0x0f)), m);
             for half in 0..2 {
                 let (a0, p0) = if half == 0 {
@@ -109,7 +110,13 @@ impl Dec {
                 unsafe { v128_store(vals.add(16 * q + 8 * half).cast(), a2) };
                 (self.a0, self.p0, self.a1) = (a0, p0, a1);
             }
-        }
+            (d, h)
+        };
+        let (d0, h0) = quarter(0);
+        let (d1, h1) = quarter(1);
+        let (d2, h2) = quarter(2);
+        let (d3, h3) = quarter(3);
+        let (d, h) = (d0 | d1 | d2 | d3, h0 | h1 | h2 | h3);
         (d, h)
     }
 }
@@ -270,8 +277,8 @@ unsafe fn solve(
     t: *mut u64,
     vals: *mut u16,
     mut read: impl FnMut(*mut u8, usize) -> usize,
-    rest: impl FnOnce(*const u8, usize, *const u64) -> (i64, i64),
-) -> (i64, i64) {
+    rest: impl FnOnce(*const u8, usize, *const u64) -> u64,
+) -> u64 {
     let mut keep = 0;
     loop {
         unsafe {
@@ -298,69 +305,39 @@ unsafe fn solve(
         }
         v
     });
-    let corner = unsafe { find_corner(t) };
-    frame(place(&Fast(t), corner as u32, targets, SLOTS as u32))
-}
-
-// The first slot of degree 2 (lanes 0 and 1 taken, 2 and 3 empty). Valid
-// inputs have one among the slots in use, so the scan stays on pages
-// already touched. Slot 0 is all empty (or junk, in a broken input).
-//
-// SAFETY: t[..SLOTS] readable.
-#[cfg(target_arch = "wasm32")]
-#[target_feature(enable = "simd128")]
-#[inline]
-unsafe fn find_corner(t: *const u64) -> usize {
-    use core::arch::wasm32::*;
-    let mut c = 0;
-    while c < SLOTS {
-        // Bits 0-3: slot c's empty lanes, bits 4-7: slot c + 1's.
-        let z = i16x8_bitmask(i16x8_eq(unsafe { v128_load(t.add(c).cast()) }, i16x8_splat(0)));
-        if z & 0xe == 0xc {
-            return c;
-        }
-        if z & 0xe0 == 0xc0 {
-            return c + 1;
-        }
-        c += 2;
-    }
-    bad()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-unsafe fn find_corner(t: *const u64) -> usize {
-    (0..SLOTS).find(|&c| (unsafe { *t.add(c) } >> 16).wrapping_sub(1) < 0xffff).unwrap_or_else(|| bad())
+    let [v0, v1, v2, v3] = targets;
+    place(Grid { t, adj: &[] }, v0, v1, v2, v3, SLOTS as u32)
 }
 
 // ---- The walk.
 
-trait Graph {
+// The adjacency lists: the fast table (adj empty) or the general path's.
+// One type for both, so `place` has two callers (wasm-opt inlines a
+// function with one into `_start`, where its loop ran out of registers).
+#[derive(Clone, Copy)]
+struct Grid<'a> {
+    t: *const u64,
+    adj: &'a [[u32; 4]],
+}
+
+impl Grid<'_> {
     // Node v's neighbours (nonzero) from the front, then zeros.
-    fn nb(&self, v: u32) -> [u32; 4];
-}
-
-struct Fast(*const u64);
-
-impl Graph for Fast {
-    #[inline]
-    fn nb(&self, v: u32) -> [u32; 4] {
-        // SAFETY: v is 0 or a slot from the table, both < SLOTS.
-        let w = unsafe { *self.0.add(v as usize) };
-        [w as u16 as u32, (w >> 16) as u16 as u32, (w >> 32) as u16 as u32, (w >> 48) as u32]
+    #[inline(always)]
+    fn nb(self, v: u32) -> [u32; 4] {
+        if self.adj.is_empty() {
+            // SAFETY: t has SLOTS entries; v is 0 or a slot from it.
+            let w = unsafe { *self.t.add(v as usize & (SLOTS - 1)) };
+            [w as u16 as u32, (w >> 16) as u16 as u32, (w >> 32) as u16 as u32, (w >> 48) as u32]
+        } else {
+            self.adj[v as usize]
+        }
     }
-}
 
-struct Dense<'a>(&'a [[u32; 4]]);
-
-impl Graph for Dense<'_> {
-    #[inline]
-    fn nb(&self, v: u32) -> [u32; 4] {
-        self.0[v as usize]
+    // Lists fill from the front, so: v has 4 neighbours.
+    #[inline(always)]
+    fn full(self, v: u32) -> bool {
+        self.nb(v)[3] != 0
     }
-}
-
-fn deg(l: [u32; 4]) -> u32 {
-    l.iter().map(|&x| (x != 0) as u32).sum()
 }
 
 // Not a square grid (the reference panics on what reaches this).
@@ -372,21 +349,11 @@ fn bad() -> ! {
     panic!("not a square grid");
 }
 
-// The light after c coming from p along the boundary: c's first neighbour
-// other than p with degree under 4.
-fn along(g: &impl Graph, p: u32, c: u32) -> u32 {
-    for x in g.nb(c) {
-        if x != 0 && x != p && deg(g.nb(x)) < 4 {
-            return x;
-        }
-    }
-    bad()
-}
-
 // The light after c going straight on from p: the neighbour of c other
 // than p that shares no neighbour with p but c (one to the side shares
 // the fourth corner of a square).
-fn straight(g: &impl Graph, p: u32, c: u32) -> u32 {
+#[inline(always)]
+fn straight(g: Grid, p: u32, c: u32) -> u32 {
     let np = g.nb(p);
     'x: for x in g.nb(c) {
         if x == 0 || x == p {
@@ -403,69 +370,182 @@ fn straight(g: &impl Graph, p: u32, c: u32) -> u32 {
 }
 
 // Where walking straight on from v first reaches the boundary, and in how
-// many steps: v and 0 if v is on it. `limit` bounds the walk.
-fn to_edge(g: &impl Graph, v: u32, limit: u32) -> (u32, u32) {
-    let l = g.nb(v);
-    if deg(l) < 4 {
-        return (v, 0);
+// many steps: v and 0 if v is on it. `limit` bounds the walk. (Packed as
+// node | steps << 32: a pair would go through the shadow stack.)
+fn to_edge(g: Grid, v: u32, limit: u32) -> u64 {
+    if !g.full(v) {
+        return v as u64;
     }
-    let (mut p, mut c, mut d) = (v, l[0], 1);
-    while deg(g.nb(c)) == 4 {
+    let (mut p, mut c, mut d) = (v, g.nb(v)[0], 1);
+    while g.full(c) {
         (p, c) = (c, straight(g, p, c));
         d += 1;
         if d > limit {
             bad();
         }
     }
-    (c, d)
+    c as u64 | (d as u64) << 32
 }
 
-// The grid positions of `v` (in one frame, a corner at (0, 0)).
-fn place(g: &impl Graph, corner: u32, v: [u32; 4], limit: u32) -> [(i64, i64); 4] {
-    let edge = v.map(|v| to_edge(g, v, limit));
-    // Round the boundary from the corner: at[k] is where edge[k] is on it,
-    // m the side's length - 1 once the next corner is reached.
-    let mut at = [u32::MAX; 4];
-    let (mut p, mut c, mut i, mut m) = (0, corner, 0, 0);
+// to_edge on the fast table, with SIMD for the straight-on test: a
+// neighbour x of c is to the side iff t[x] holds one of p's neighbours
+// other than c. t[x] goes into both halves of a vector, p's four
+// neighbours into two (each in 4 lanes), so two compares do all 16 pairs;
+// c's lane in t[x] is zeroed first (p's neighbours are all nonzero, as p
+// has four).
+#[cfg(target_arch = "wasm32")]
+#[target_feature(enable = "simd128")]
+unsafe fn to_edge_fast(t: *const u64, v: u32, limit: u32) -> u64 {
+    use core::arch::wasm32::*;
+    // SAFETY (all loads): slots are < SLOTS.
+    let w = |x: u32| unsafe { *t.add(x as usize) };
+    let ws = |x: u32| unsafe { v128_load64_splat(t.add(x as usize).cast()) };
+    if w(v) >> 48 == 0 {
+        return v as u64;
+    }
+    let (mut p, mut c, mut d) = (v, w(v) as u16 as u32, 1);
     loop {
-        for k in 0..4 {
-            if edge[k].0 == c {
-                at[k] = i;
-            }
-        }
-        if m != 0 && at.iter().all(|&a| a != u32::MAX) {
+        let wc = w(c);
+        if wc >> 48 == 0 {
             break;
         }
-        (p, c) = (c, along(g, p, c));
-        i += 1;
-        if m == 0 && deg(g.nb(c)) == 2 {
-            m = i;
-        }
-        if c == corner || i > limit {
+        let pv = ws(p);
+        let lo = i16x8_shuffle::<0, 0, 0, 0, 1, 1, 1, 1>(pv, pv);
+        let hi = i16x8_shuffle::<2, 2, 2, 2, 3, 3, 3, 3>(pv, pv);
+        let cv = i16x8_splat(c as i16);
+        let side = |x: u32| {
+            let a = ws(x);
+            let a = v128_andnot(a, i16x8_eq(a, cv));
+            v128_any_true(v128_or(i16x8_eq(a, lo), i16x8_eq(a, hi)))
+        };
+        // c's neighbours but p: two to the side, one straight on (taken
+        // untested if the first two are sides).
+        let (x0, x1, x2, x3) = (wc as u16 as u32, (wc >> 16) as u16 as u32, (wc >> 32) as u16 as u32, (wc >> 48) as u32);
+        let (y0, y1, y2) = if x0 == p {
+            (x1, x2, x3)
+        } else if x1 == p {
+            (x0, x2, x3)
+        } else if x2 == p {
+            (x0, x1, x3)
+        } else {
+            (x0, x1, x2)
+        };
+        let next = if !side(y0) {
+            y0
+        } else if !side(y1) {
+            y1
+        } else {
+            y2
+        };
+        (p, c) = (c, next);
+        d += 1;
+        if d > limit {
             bad();
         }
     }
-    let m = m as i64;
-    core::array::from_fn(|k| {
-        let (i, d) = (at[k] as i64, edge[k].1 as i64);
-        let t = i % m;
-        match i / m {
-            0 => (t, d),
-            1 => (m - d, t),
-            2 => (m - t, m - d),
-            _ => (d, m - t),
+    c as u64 | (d as u64) << 32
+}
+
+// The answer (packed) from the nodes v0..v3 of the four `LIGHTS`: their
+// grid positions, in one frame, compared with the anchors. A function of
+// its own, so the walks don't compete for registers with all of `_start`
+// (they spilled), and all in scalars: an array indexed in a loop, or a
+// returned pair, would live on the shadow stack, a page of its own.
+//
+// The frame: light 1's walk landed on b0, at (0, 0); going round the
+// boundary from there starts along +x, the inside on the left (+y; if it
+// is really on the right, the frame is mirrored, which `frame` allows
+// for), turning left at each corner, until it has passed the other
+// walks' landings: a light d steps in from a landing passed at (x, y)
+// heading (dx, dy) is at (x - d dy, y + d dx).
+#[inline(never)]
+fn place(g: Grid, v0: u32, v1: u32, v2: u32, v3: u32, limit: u32) -> u64 {
+    let e = |v| {
+        #[cfg(target_arch = "wasm32")]
+        let e = if g.adj.is_empty() { unsafe { to_edge_fast(g.t, v, limit) } } else { to_edge(g, v, limit) };
+        #[cfg(not(target_arch = "wasm32"))]
+        let e = to_edge(g, v, limit);
+        (e as u32, (e >> 32) as i64)
+    };
+    let ((b0, d0), (b1, d1), (b2, d2), (b3, d3)) = (e(v0), e(v1), e(v2), e(v3));
+    // Round the boundary: (x, y) heading (dx, dy) was where the walk
+    // stood at step `from` (the start or the last corner), so step i is
+    // at (x, y) + (i - from) (dx, dy). The inner loop only steps on to
+    // the next corner or landing; the outer one deals with them (a landing
+    // found is set to NONE, which no node is).
+    const NONE: u32 = u32::MAX;
+    let (mut b1, mut b2, mut b3) = (b1, b2, b3);
+    let (mut q1, mut q2, mut q3) = ((0, 0), (0, 0), (0, 0));
+    let (mut x, mut y, mut dx, mut dy, mut from) = (0i64, 0i64, 1i64, 0i64, 0u32);
+    let (mut p, mut c, mut l, mut i) = (0, b0, g.nb(b0), 0u32);
+    let lim = limit.min(0xffff);
+    loop {
+        let n = (i - from) as i64;
+        let at = |d: i64| (x + n * dx - d * dy, y + n * dy + d * dx);
+        if c == b1 {
+            (q1, b1) = (at(d1), NONE);
         }
-    })
+        if c == b2 {
+            (q2, b2) = (at(d2), NONE);
+        }
+        if c == b3 {
+            (q3, b3) = (at(d3), NONE);
+        }
+        if b1 & b2 & b3 == NONE {
+            break;
+        }
+        if i > 0 && l[2] == 0 {
+            // A corner: turn left.
+            (x, y, from) = (x + n * dx, y + n * dy, i);
+            (dx, dy) = (-dy, dx);
+        }
+        loop {
+            // The next light round: c's neighbours but p are the next and
+            // one inside (none at a corner; at the start, p = 0 and either
+            // way round will do).
+            let (y0, y1) = if l[0] == p {
+                (l[1], l[2])
+            } else if l[1] == p {
+                (l[0], l[2])
+            } else {
+                (l[0], l[1])
+            };
+            (p, c) = (c, if y1 == 0 || !g.full(y0) { y0 } else { y1 });
+            l = g.nb(c);
+            i += 1;
+            if c == b0 || i > lim {
+                bad();
+            }
+            if (l[2] == 0) | (c == b1) | (c == b2) | (c == b3) {
+                break;
+            }
+        }
+    }
+    pack(frame((0, d0), q1, q2, q3))
+}
+
+// The answer as two i32s in a u64 (a pair would go through the shadow
+// stack). Positions are within a few side lengths of the anchors, and the
+// side is under 1024 for a 1 MiB input.
+fn pack((x, y): (i64, i64)) -> u64 {
+    x as u32 as u64 | (y as u32 as u64) << 32
+}
+
+fn unpack(a: u64) -> (i64, i64) {
+    (a as u32 as i32 as i64, (a >> 32) as u32 as i32 as i64)
 }
 
 // Lights 1, 2 and 3 (the anchors) and 2026 (the answer).
 const LIGHTS: [u32; 4] = [1, 2, 3, 2026];
 const ANCHORS: [(i64, i64); 3] = [(47, 30), (29, 59), (56, 35)];
 
-// Light 2026's position in the anchors' frame, from all four lights'
-// positions in any frame. Exactly one orientation must fit.
-fn frame(pos: [(i64, i64); 4]) -> (i64, i64) {
-    let rel = |k: usize| (pos[k].0 - pos[0].0, pos[k].1 - pos[0].1);
+// Light 2026's position in the anchors' frame, from the four lights'
+// positions in any frame. Exactly one orientation must fit (with these
+// anchors at most one can: the two offsets from light 1 aren't parallel).
+#[inline(always)]
+fn frame(p0: (i64, i64), p1: (i64, i64), p2: (i64, i64), p3: (i64, i64)) -> (i64, i64) {
+    let rel = |p: (i64, i64)| (p.0 - p0.0, p.1 - p0.1);
+    let (r1, r2, r3) = (rel(p1), rel(p2), rel(p3));
     let (a1, a2) = ((ANCHORS[1].0 - ANCHORS[0].0, ANCHORS[1].1 - ANCHORS[0].1), (ANCHORS[2].0 - ANCHORS[0].0, ANCHORS[2].1 - ANCHORS[0].1));
     let (mut fits, mut answer) = (0, (0, 0));
     for o in 0..8 {
@@ -474,9 +554,9 @@ fn frame(pos: [(i64, i64); 4]) -> (i64, i64) {
             let (x, y) = if o & 4 != 0 { (y, x) } else { (x, y) };
             (if o & 2 != 0 { -x } else { x }, if o & 1 != 0 { -y } else { y })
         };
-        if turn(rel(1)) == a1 && turn(rel(2)) == a2 {
+        if turn(r1) == a1 && turn(r2) == a2 {
             fits += 1;
-            let (x, y) = turn(rel(3));
+            let (x, y) = turn(r3);
             answer = (ANCHORS[0].0 + x, ANCHORS[0].1 + y);
         }
     }
@@ -538,7 +618,7 @@ impl General<'_> {
 
 // The answer from the fast table t and the text after what it holds (from
 // a line start), in zeroed tables of the sizes general_sizes gives.
-fn general(text: &[u8], t: &[u64], keys: &mut [u32], vals: &mut [u32], adj: &mut [[u32; 4]]) -> (i64, i64) {
+fn general(text: &[u8], t: &[u64], keys: &mut [u32], vals: &mut [u32], adj: &mut [[u32; 4]]) -> u64 {
     let mut g = General { keys, vals, adj, n: 0 };
     for (slot, &w) in t.iter().enumerate().skip(1) {
         if w != 0 {
@@ -569,13 +649,13 @@ fn general(text: &[u8], t: &[u64], keys: &mut [u32], vals: &mut [u32], adj: &mut
             (v, digits) = (0, false);
         }
     }
-    let n = g.n as usize;
-    let Some(corner) = (1..=n).find(|&v| deg(g.adj[v]) == 2) else { bad() };
+    let n = g.n;
     let targets = LIGHTS.map(|id| match g.vals[g.slot(id)] {
         0 => bad(),
         v => v,
     });
-    frame(place(&Dense(g.adj), corner as u32, targets, n as u32))
+    let [v0, v1, v2, v3] = targets;
+    place(Grid { t: core::ptr::null(), adj: g.adj }, v0, v1, v2, v3, n)
 }
 
 #[cfg(not(target_os = "wasi"))]
@@ -616,12 +696,13 @@ fn main() {
             },
         )
     };
-    println!("{},{}", answer.0, answer.1);
+    let (x, y) = unpack(answer);
+    println!("{x},{y}");
 }
 
 #[cfg(target_os = "wasi")]
 mod wasi {
-    use super::{PAD, SLOTS, general, general_sizes, solve};
+    use super::{PAD, SLOTS, general, general_sizes, solve, unpack};
     use core::arch::wasm32::*;
 
     #[repr(C)]
@@ -704,7 +785,7 @@ mod wasi {
     // statics (memory grown as it fills), then its tables. Rare, so it may
     // touch pages freely.
     #[inline(never)]
-    fn rest(buf: *const u8, n: usize, t: *const u64) -> (i64, i64) {
+    fn rest(buf: *const u8, n: usize, t: *const u64) -> u64 {
         // Nothing lives from __heap_base on: the pointer is made from the
         // plain address (exposed provenance), as for any memory Rust didn't
         // allocate. Memory there is still zero.
@@ -768,7 +849,8 @@ mod wasi {
         }
     }
 
-    fn answer((x, y): (i64, i64)) {
+    fn answer(a: u64) {
+        let (x, y) = unpack(a);
         // SAFETY: out is only used here, through raw pointers; "x,y\n" fits
         // in 2 * 20 + 2 bytes, written from out[42] down.
         let out = unsafe { &raw mut ST.out }.cast::<u8>();
