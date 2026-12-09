@@ -19,6 +19,7 @@ run-my-wasm leaderboard (ranked by exec time, wasm size breaks ties).
 - Opt solutions: `tools/check.sh D P [inputs...]` compares `part_P_opt.rs` with the
   reference `part_P.rs` on every input (default: the day's examples and input.txt), native,
   node:wasi and the JS shim, then prints wasm size and a shim timing.
+  Day 7 part 2: example.txt has no X (the reference traps), so: `tools/check.sh 7 2 day_07/example2.txt day_07/input.txt`.
 - Fuzz an opt: `node tools/fuzz.mjs D P [N=2000] [seed=1]` checks `part_P_opt.rs` against
   `part_P.rs` on the day's edge cases (empty, no final newline, CRLF, exactly 1 MiB, ...) plus
   N seeded random inputs: opt native (debug, overflow checks on) and opt wasm under the JS
