@@ -24,6 +24,7 @@ const pages = [
   { to: "/", label: "The harness" },
   { to: "/optimization", label: "The optimization" },
   { to: "/round-2", label: "Round 2: Wasmtime" },
+  { to: "/round-3", label: "Round 3: one machine" },
 ];
 
 export function Layout({ children }: { children: React.ReactNode }) {

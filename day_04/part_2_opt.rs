@@ -81,6 +81,17 @@ unsafe fn fits(s: *const u8, n: usize, w: usize, ring: *mut u8) -> bool {
                 // Whole blocks, then one more ending at m (overlapping the
                 // previous one: merging a column twice changes nothing).
                 let mut j = 0;
+                // Four at a time, one branch for the four.
+                while j + 4 * B < m {
+                    let bad = block(prev.add(j), cur.add(j), ring.add(j))
+                        | block(prev.add(j + B), cur.add(j + B), ring.add(j + B))
+                        | block(prev.add(j + 2 * B), cur.add(j + 2 * B), ring.add(j + 2 * B))
+                        | block(prev.add(j + 3 * B), cur.add(j + 3 * B), ring.add(j + 3 * B));
+                    if bad {
+                        return false;
+                    }
+                    j += 4 * B;
+                }
                 while j + B < m {
                     if block(prev.add(j), cur.add(j), ring.add(j)) {
                         return false;
@@ -204,132 +215,126 @@ unsafe fn period(s: *const u8, n: usize, ring: *mut u8, keys: *mut Keys) -> u64 
     n as u64
 }
 
-// A block's newlines as a bit mask: bit i * NL_BIT for byte i.
-#[cfg(target_arch = "wasm32")]
-const NL_BIT: u32 = 1;
-#[cfg(not(target_arch = "wasm32"))]
-const NL_BIT: u32 = 8;
-
-// The '\n' among the B bytes at p (NL_BIT apart in the result).
+// Bits for the 64 bytes at p equal to c.
 //
-// SAFETY: B bytes readable at p.
+// SAFETY: 64 bytes readable at p.
 #[cfg(target_arch = "wasm32")]
 #[target_feature(enable = "simd128")]
 #[inline]
-unsafe fn newlines(p: *const u8) -> u64 {
+unsafe fn eqb(p: *const u8, c: u8) -> u64 {
     use core::arch::wasm32::*;
-    let v = unsafe { v128_load(p.cast()) };
-    u8x16_bitmask(u8x16_eq(v, u8x16_splat(b'\n'))) as u64
+    let m = |k: usize| {
+        let v = unsafe { v128_load(p.add(16 * k).cast()) };
+        u8x16_bitmask(u8x16_eq(v, u8x16_splat(c))) as u64
+    };
+    m(0) | m(1) << 16 | m(2) << 32 | m(3) << 48
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-unsafe fn newlines(p: *const u8) -> u64 {
-    const LO: u64 = 0x7f7f_7f7f_7f7f_7f7f;
-    let t = unsafe { p.cast::<u64>().read_unaligned() } ^ 0x0a0a_0a0a_0a0a_0a0a;
-    // High bit of each zero byte of t, exactly.
-    !(((t & LO) + LO) | t) & !LO
+unsafe fn eqb(p: *const u8, c: u8) -> u64 {
+    (0..64).fold(0, |m, i| m | ((unsafe { *p.add(i) } == c) as u64) << i)
 }
 
-// Copies the B bytes at p to d.
-//
-// SAFETY: B bytes readable at p and writable at d.
-#[cfg(target_arch = "wasm32")]
-#[target_feature(enable = "simd128")]
-#[inline]
-unsafe fn copy(p: *const u8, d: *mut u8) {
-    use core::arch::wasm32::*;
-    unsafe { v128_store(d.cast(), v128_load(p.cast())) };
-}
+// For each 8-bit mask k, the positions of k's set bits in order, one per
+// byte (the bytes past them are 0): the shuffle that packs the bytes k
+// keeps. Built at run time (a data segment would cost more to map).
+type Table = [u64; 256];
 
-#[cfg(not(target_arch = "wasm32"))]
-unsafe fn copy(p: *const u8, d: *mut u8) {
-    unsafe { d.cast::<u64>().write_unaligned(p.cast::<u64>().read_unaligned()) };
-}
-
-// Joins the lines as str::lines does: drops every '\n' and a '\r' right
-// before one. Lines may be split anywhere between reads.
-struct Strip {
-    // Bytes kept so far, and whether the last byte seen was '\r'.
-    len: usize,
-    cr: bool,
-}
-
-impl Strip {
-    // Appends the n bytes just read to buf[len + B..] to the kept bytes at
-    // buf[len..]. The input goes by in blocks of B bytes, a fixed stride, so
-    // no load waits on the one before. Each copy stores B bytes but never
-    // past the next byte still to copy: the gap between the two starts at
-    // B and only grows.
-    //
-    // SAFETY: buf[len..len + n + 3B] readable and writable.
-    #[cfg_attr(target_arch = "wasm32", target_feature(enable = "simd128"))]
-    #[inline]
-    unsafe fn feed(&mut self, buf: *mut u8, n: usize) {
-        let src = unsafe { buf.add(self.len + B) };
-        let mut dst = unsafe { buf.add(self.len) };
-        // Bytes before src + c are copied (stores may have overwritten
-        // them since: read only from c on); cr: src[c - 1] was '\r'.
-        let mut cr = self.cr;
-        let mut c = 0;
-        let mut pos = 0;
-        while pos < n {
-            // SAFETY (the whole loop): pos < n, pos <= c <= pos + B, so
-            // every read is within 2B of src + pos; dst + B <= src + c.
-            let mut m = unsafe { newlines(src.add(pos)) };
-            let end = n.min(pos + B);
-            if end - pos < B {
-                m &= (1 << ((end - pos) as u32 * NL_BIT)) - 1;
-            }
-            while m != 0 {
-                let j = pos + (m.trailing_zeros() / NL_BIT) as usize;
-                m &= m - 1;
-                // Keep src[c..j] (under B bytes: c > j - B), less a '\r'
-                // right before the '\n' (kept earlier, maybe in an
-                // earlier read).
-                unsafe {
-                    if j > c {
-                        cr = *src.add(j - 1) == b'\r';
-                    }
-                    copy(src.add(c), dst);
-                    dst = dst.add(j - c).sub(cr as usize);
-                }
-                cr = false;
-                c = j + 1;
-            }
-            // The rest of the block (c may already be one past it).
-            if c < end {
-                unsafe {
-                    cr = *src.add(end - 1) == b'\r';
-                    copy(src.add(c), dst);
-                    dst = dst.add(end - c);
-                }
-                c = end;
-            }
-            pos += B;
+fn fill(t: &mut Table) {
+    t[0] = 0;
+    for b in 0..8 {
+        // The masks with top bit b: those below, with b appended.
+        for m in 0..1 << b {
+            t[m | 1 << b] = t[m] | (b as u64) << (8 * (m as u64).count_ones());
         }
-        self.len = unsafe { dst.offset_from(buf) } as usize;
-        self.cr = cr;
     }
+}
+
+// Writes the bytes p[i], i < 16, with bit i of k set, in order, to d (16
+// bytes written, those past the packed ones junk).
+//
+// SAFETY: p[..16] readable, d[..16] writable.
+#[cfg(target_arch = "wasm32")]
+#[target_feature(enable = "simd128")]
+#[inline]
+unsafe fn pack16(p: *const u8, k: u64, t: &Table, d: *mut u8) {
+    use core::arch::wasm32::*;
+    let lo = k & 0xff;
+    // The high 8 bytes' positions, 8 on.
+    let idx = u64x2(t[lo as usize], t[(k >> 8) as usize] + 0x0808_0808_0808_0808);
+    let o = i8x16_swizzle(unsafe { v128_load(p.cast()) }, idx);
+    unsafe {
+        v128_store64_lane::<0>(o, d.cast());
+        v128_store64_lane::<1>(o, d.add(lo.count_ones() as usize).cast());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+unsafe fn pack16(p: *const u8, k: u64, t: &Table, d: *mut u8) {
+    let mut d = d;
+    for (h, k) in [k & 0xff, k >> 8].into_iter().enumerate() {
+        let x = unsafe { p.add(8 * h).cast::<u64>().read_unaligned() }.to_le_bytes();
+        let idx = t[k as usize].to_le_bytes();
+        unsafe {
+            d.cast::<u64>().write_unaligned(u64::from_le_bytes(idx.map(|i| x[i as usize])));
+            d = d.add(k.count_ones() as usize);
+        }
+    }
+}
+
+// How far the barcode trails the input it is stripped from: each store is
+// 8 bytes, and must not reach input not yet read.
+const LAG: usize = 8;
+
+// Joins the lines as str::lines does, in place: the input at
+// buf[LAG..LAG + n] becomes the barcode at buf[..len], len returned (every
+// '\n' dropped, and a '\r' right before one). No per-line work: each 16
+// input bytes are packed with one shuffle built from t, branch-free.
+//
+// SAFETY: buf[..LAG + n + 65] readable and writable, and buf[LAG + n] not
+// '\n'.
+#[cfg_attr(target_arch = "wasm32", target_feature(enable = "simd128"))]
+#[inline]
+unsafe fn strip(buf: *mut u8, n: usize, t: &Table) -> usize {
+    let src = unsafe { buf.add(LAG) };
+    let mut d = 0;
+    let mut pos = 0;
+    while pos < n {
+        // SAFETY: pos < n, so src[pos..pos + 65] is readable.
+        let p = unsafe { src.add(pos) };
+        let (lf, cr) = unsafe { (eqb(p, b'\n'), eqb(p, b'\r')) };
+        let next = (unsafe { *p.add(64) } == b'\n') as u64;
+        let mut keep = !(lf | cr & (lf >> 1 | next << 63));
+        if n - pos < 64 {
+            keep &= (1 << (n - pos)) - 1;
+        }
+        for u in 0..4 {
+            let k = keep >> (16 * u) & 0xffff;
+            // SAFETY: d <= pos + 16u (bytes kept so far), so the stores end
+            // at or before src[pos + 16u + 8], within these 16 bytes.
+            unsafe { pack16(p.add(16 * u), k, t, buf.add(d)) };
+            d += k.count_ones() as usize;
+        }
+        pos += 64;
+    }
+    d
 }
 
 #[cfg(not(target_os = "wasi"))]
 fn main() {
     let input = aoc::input();
-    let mut buf = vec![0u8; 2 * input.len() + 6 * B];
-    let mut st = Strip { len: 0, cr: false };
-    // In uneven pieces, like reads, so '\r' and '\n' get split up too.
-    for chunk in input.chunks(1001) {
-        buf[st.len + B..st.len + B + chunk.len()].copy_from_slice(chunk);
-        unsafe { st.feed(buf.as_mut_ptr(), chunk.len()) };
-    }
-    let n = st.len;
+    let mut t = [0; 256];
+    fill(&mut t);
+    let mut buf = vec![0u8; LAG + 2 * input.len() + 65 + B];
+    buf[LAG..LAG + input.len()].copy_from_slice(input);
+    let n = unsafe { strip(buf.as_mut_ptr(), input.len(), &t) };
     let (s, ring) = buf.split_at_mut(n);
     aoc::answer(unsafe { period(s.as_ptr(), n, ring.as_mut_ptr()) });
 }
 
 #[cfg(target_os = "wasi")]
 mod wasi {
-    use super::{B, Keys, Strip, period};
+    use super::{B, Keys, LAG, Table, fill, period, strip};
     use core::arch::wasm32::*;
 
     #[repr(C)]
@@ -344,12 +349,18 @@ mod wasi {
         fn fd_write(fd: u32, iovs: *const Iovec, iovs_len: usize, nwritten: *mut usize) -> u16;
     }
 
+    unsafe extern "C" {
+        // Set by wasm-ld: the end of the statics (and the stack below them).
+        static __heap_base: u8;
+    }
+
     // The board caps input at 1 MiB; anything longer traps.
     const CAP: usize = 1 << 20;
+    const PAGE: usize = 65536;
 
-    // All mutable state in one static, page-aligned, the I/O fields right
-    // before the input: the barcode (at most CAP bytes), then the ring
-    // (at most as long). Fresh memory is zero: no data segment.
+    // All mutable state in one static, page-aligned; the input goes right
+    // after it, past the statics, in memory grown as it fills. Fresh memory
+    // is zero: no data segment.
     #[repr(C, align(4096))]
     struct State {
         iov: Iovec,
@@ -357,14 +368,14 @@ mod wasi {
         // The answer's digits: u64::MAX has 20, plus the newline.
         out: [u8; 24],
         keys: Keys,
-        buf: [u8; 2 * CAP + 6 * B],
+        table: Table,
     }
     static mut ST: State = State {
         iov: Iovec { buf: core::ptr::null(), len: 0 },
         nio: 0,
         out: [0; 24],
         keys: Keys { colour: [[0; 16]; 16], at: [0; 16] },
-        buf: [0; 2 * CAP + 6 * B],
+        table: [0; 256],
     };
 
     // One fd_read/fd_write of `len` bytes at `buf` on `fd`; returns how many
@@ -386,6 +397,15 @@ mod wasi {
                 unreachable();
             }
             *nio
+        }
+    }
+
+    // Grows memory until its first `end` bytes exist.
+    #[inline]
+    fn reach(end: usize) {
+        let have = memory_size(0) * PAGE;
+        if end > have && memory_grow(0, (end - have).div_ceil(PAGE)) == usize::MAX {
+            unreachable();
         }
     }
 
@@ -425,30 +445,40 @@ mod wasi {
     #[unsafe(no_mangle)]
     #[target_feature(enable = "simd128")]
     extern "C" fn _start() {
-        let buf = unsafe { &raw mut ST.buf }.cast::<u8>();
-        let mut st = Strip { len: 0, cr: false };
-        let mut total = 0;
-        // Each read lands B bytes past what is kept so far (Strip::feed),
-        // so the barcode ends up at buf[..len].
+        // Nothing lives from __heap_base on: the pointer is made from the
+        // plain address (exposed provenance), as for any memory Rust didn't
+        // allocate. buf[LAG - 1] is fresh memory, zero: not '\r'.
+        let base = (&raw const __heap_base).expose_provenance();
+        let buf: *mut u8 = core::ptr::with_exposed_provenance_mut(base);
+        let mut n = 0;
         loop {
-            // SAFETY: len <= total <= CAP, and the read (CAP + 1 - total
-            // bytes) and feed's B bytes past it fit.
-            let n = syscall(fd_read, 0, unsafe { buf.add(st.len + B) }, CAP + 1 - total);
-            if n == 0 {
-                break;
-            }
-            total += n;
-            if total > CAP {
+            // The input so far, then room for at least one more byte and the
+            // 65 the strip reads past it.
+            if n > CAP {
                 unreachable();
             }
-            // SAFETY: fd_read just wrote buf[len..len + n].
-            unsafe { st.feed(buf, n) };
+            reach(base + LAG + n + 1 + 65);
+            let room = memory_size(0) * PAGE - (base + LAG + n + 65);
+            // SAFETY: buf[LAG + n..][..room] is inside memory, past the
+            // statics.
+            let got = syscall(fd_read, 0, unsafe { buf.add(LAG + n) }, room.min(CAP + 1 - n));
+            if got == 0 {
+                break;
+            }
+            n += got;
         }
-        let n = st.len;
-        // SAFETY: the ring starts past the barcode, rounded up, and its
-        // n + B bytes fit: n + 2B + n + B <= 2 CAP + 4B.
-        let ring = unsafe { buf.add((n + B) & !(B - 1)) };
-        answer(unsafe { period(buf, n, ring, &raw mut ST.keys) });
+        // SAFETY: table is only used here.
+        let t = unsafe { &mut *&raw mut ST.table };
+        fill(t);
+        // SAFETY: buf[..LAG + n + 65] exists (reach above), fresh past the
+        // input: zero, no '\n'.
+        let len = unsafe { strip(buf, n, t) };
+        // The ring after the barcode, in what the strip freed if it fits.
+        let ring = (len + B) & !(B - 1);
+        reach(base + ring + len + B);
+        // SAFETY: buf[..len] is the barcode; buf[ring..ring + len + B]
+        // exists and is disjoint from it; keys is only used by period.
+        answer(unsafe { period(buf, len, buf.add(ring), &raw mut ST.keys) });
     }
 }
 
@@ -457,9 +487,13 @@ mod tests {
     use super::*;
 
     fn solve(input: &[u8]) -> u64 {
-        let s: Vec<u8> = input.split(|&b| b == b'\n').flat_map(|l| l.strip_suffix(b"\r").unwrap_or(l)).copied().collect();
-        let mut ring = vec![0; s.len() + B];
-        unsafe { period(s.as_ptr(), s.len(), ring.as_mut_ptr()) }
+        let mut t = [0; 256];
+        fill(&mut t);
+        let mut buf = vec![0u8; LAG + 2 * input.len() + 65 + B];
+        buf[LAG..LAG + input.len()].copy_from_slice(input);
+        let n = unsafe { strip(buf.as_mut_ptr(), input.len(), &t) };
+        let (s, ring) = buf.split_at_mut(n);
+        unsafe { period(s.as_ptr(), n, ring.as_mut_ptr()) }
     }
 
     #[test]

@@ -23,7 +23,7 @@ if (!globalThis.gc) {
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const [D, P] = process.argv.slice(2, 4).map(Number);
 const N = Number(process.argv[4] ?? 2000), seed = Number(process.argv[5] ?? 1);
-if (![1, 2, 3, 4].includes(D) || ![1, 2].includes(P) || !(N >= 0)) {
+if (![1, 2, 3, 4, 5, 6].includes(D) || ![1, 2].includes(P) || !(N >= 0)) {
   console.error("usage: node tools/fuzz.mjs <day> <part> [N=2000] [seed=1]");
   process.exit(2);
 }
@@ -186,6 +186,111 @@ const gen = {
       return lines(ls);
     },
   },
+  5: {
+    edges() {
+      const all = "[oct] [1->9] [*9] [*5] [/3] [6] [bksp] [9] [0->2] [12->3] [->7] [5->] [*0] [/1] [007] [99999999999]";
+      return [["empty", ""], ["newline only", "\n"], ["example", "[9] [*9] [/2] [1->9] [oct] [bksp]\n"],
+        ["like the real input", "[oct] [1->9] [*9] [*5] [/3] [6] [bksp] [9] [0->2]\n"],
+        ["one zero", "[0]"], ["leading zeros", "[007] [00] [*007] [/007] [01->002]\n"],
+        ["to u64 max", "[1844674407] [370955161] [5] [/2]\n"], ["past u64", "[1844674407] [370955161] [6] [bksp] [oct]\n"],
+        ["mul past u64", "[*1099511627776] [3] [7]\n"], ["mul by 2^64", "[*18446744073709551616] [3]\n"], ["mul to u64 edge", "[4294967296] [*4294967295] [*4294967296] [1->2]\n"],
+        ["appends to 39 digits", "[1234567890123] [bksp]\n"],
+        ["empty A", "[->5] [3]\n"], ["empty B", "[1->] [12] [/2]\n"], ["plus sign", "[*+5] [/+3] [3]\n"], ["plus append", "[+5]\n"], ["plus zero", "[+0] [/2] [00]\n"],
+        ["oct only", "[oct] [7]\n"], ["bksp only", "[bksp]"], ["no brackets", "5 *3 oct\n"], ["double brackets", "[[5]] [[*3]]\n"],
+        ["tabs, CRLF, lines", "[3]\t[*7]\r\n[oct]\n\n  [1->4]\r\n"], ["every kind, 16 buttons", all + "\n"],
+        ["20 buttons", Array.from({ length: 20 }, (_, i) => `[${i}]`).join(" ")],
+        ["multi-digit replaces", "[123] [*1001] [12->345] [3->] [45->6] [00->1] [bksp]\n"],
+        ["big frontier past 10^8", "[99999] [*999] [1->2] [9->8] [oct]\n"]];
+    },
+    random() {
+      const digs = (n) => Array.from({ length: n }, () => int(0, 9)).join("");
+      const num = () => {
+        const r = rnd();
+        const n = r < 0.6 ? 1 : r < 0.8 ? int(2, 3) : r < 0.95 ? int(4, 10) : int(11, 25);
+        let d = digs(n);
+        if (n > 1 && rnd() < 0.7) d = int(1, 9) + d.slice(1);
+        return d;
+      };
+      const btn = () => {
+        const k = pick(["app", "app", "app", "mul", "mul", "div", "div", "rep", "rep", "rep", "oct", "bksp"]);
+        if (k === "app") return num();
+        if (k === "mul") return "*" + num();
+        if (k === "div") { let d = num(); if (/^0+$/.test(d) && rnd() < 0.9) d = String(int(1, 9)); return "/" + d; }
+        if (k === "rep") {
+          const s = () => { const r = rnd(); return r < 0.75 ? String(int(0, 9)) : r < 0.95 ? digs(int(2, 3)) : r < 0.98 ? "" : digs(int(4, 8)); };
+          return s() + "->" + s();
+        }
+        return k;
+      };
+      const n = pick([1, 2, 3, 5, 8, 9, 9, 10, 12, 15, int(1, 20)]);
+      let bs = Array.from({ length: n }, btn);
+      if (rnd() < 0.2) { const b = pick(bs); bs.splice(int(0, bs.length), 0, b); }
+      bs = bs.map((b) => (rnd() < 0.97 ? `[${b}]` : b));
+      if (rnd() < 0.8) return bs.join(" ") + (rnd() < 0.8 ? "\n" : "");
+      const ls = []; for (let i = 0; i < bs.length;) { const k = int(1, 5); ls.push(bs.slice(i, i + k).join(pick([" ", "  ", "\t"]))); i += k; }
+      return lines(ls);
+    },
+  },
+  6: (() => {
+    // n distinct IDs, drawn from 0..span (n <= span + 1).
+    const distinct = (n, span) => {
+      if (span < 4 * n) return shuffle(Array.from({ length: span + 1 }, (_, i) => i)).slice(0, n);
+      const set = new Set(); while (set.size < n) set.add(int(0, span)); return shuffle([...set]);
+    };
+    // Lights labelled `ids` (row-major) on an s x s grid, as input lines: each
+    // connection listed from one side or (pBoth) both, lines and lists
+    // shuffled, (pSplit) a light's list sometimes over two lines, each ID
+    // written with (pZero) leading zeros, 1-9 of them.
+    const grid = (s, ids, { pBoth = 0, pSplit = 0, pZero = 0, crlf, trail } = {}) => {
+      const lists = ids.map(() => []);
+      const link = (a, b) => {
+        const side = rnd() < pBoth ? 2 : int(0, 1);
+        if (side !== 1) lists[a].push(b);
+        if (side !== 0) lists[b].push(a);
+      };
+      for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
+        if (x + 1 < s) link(y * s + x, y * s + x + 1);
+        if (y + 1 < s) link(y * s + x, (y + 1) * s + x);
+      }
+      const id = (i) => (rnd() < pZero ? "0".repeat(int(1, 9)) : "") + ids[i];
+      const ls = [];
+      lists.forEach((l, i) => {
+        if (!l.length) return;
+        shuffle(l);
+        const cut = l.length > 1 && rnd() < pSplit ? int(1, l.length - 1) : l.length;
+        for (const part of [l.slice(0, cut), l.slice(cut)]) if (part.length) ls.push(`${id(i)}-${part.map(id).join(",")}`);
+      });
+      return lines(shuffle(ls), crlf, trail);
+    };
+    const real = () => { const ids = shuffle(Array.from({ length: 1681 }, (_, i) => i + 1)); ids[ids.indexOf(1681)] = 2026; return ids; };
+    return {
+      edges() {
+        return [["empty", ""], ["newline only", "\n"], ["1x1", "5-\n"],
+          ["3x3", grid(3, distinct(9, 9))], ["3x3, 0 in the middle", grid(3, [1, 2, 3, 4, 0, 5, 6, 7, 8])],
+          ["like the real input", grid(41, real(), { trail: true })],
+          ["like the real input, CRLF, no final newline", grid(41, real(), { crlf: true, trail: false })],
+          ["every connection twice", grid(41, real(), { pBoth: 1 })],
+          ["IDs up to 65534", grid(61, distinct(3721, 65534))],
+          ["65534 in the middle", grid(3, [1, 2, 3, 4, 65534, 5, 6, 7, 8])],
+          ["65535 in the middle", grid(3, [1, 2, 3, 4, 65535, 5, 6, 7, 8])],
+          ["65535 at a corner", grid(5, [65535, ...distinct(24, 100)])],
+          ["u32::MAX", grid(7, [...distinct(48, 1000), 4294967295])],
+          ["8-character IDs", grid(9, distinct(81, 99), { pZero: 0.5 })],
+          ["one 65535 among 61x61", grid(61, [...distinct(3720, 9999), 65535])],
+          ["201x201, IDs up to 65534", grid(201, distinct(40401, 65534), { trail: true })],
+          ["141x141, large IDs", grid(141, distinct(19881, 4294967295), { trail: true })]];
+      },
+      random() {
+        const s = pick([3, 3, 5, 7, 9, 11, 2 * int(1, 30) + 1]), n = s * s;
+        const kind = pick(["dense", "dense", "gaps", "gaps", "wide", "huge"]);
+        const span = { dense: n - 1, gaps: n * int(2, 10), wide: 65534, huge: 4294967295 }[kind];
+        const ids = distinct(n, span);
+        // A few IDs past the fast path's range.
+        if (kind !== "huge" && rnd() < 0.15) for (let k = int(1, 3); k--;) ids[int(0, n - 1)] = int(65535, 70000) + k * 100000;
+        return grid(s, ids, { pBoth: pick([0, 0, 0.1, 0.5, 1]), pSplit: pick([0, 0, 0.1]), pZero: pick([0, 0, 0, 0.05]) });
+      },
+    };
+  })(),
 }[D];
 
 // Day 1: is the reference's answer decided by hash order (tie at 3rd place)?
