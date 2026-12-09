@@ -93,7 +93,8 @@ function lines(ls, crlf = rnd() < 0.15, trail = rnd() < 0.8) {
 }
 const grid = (w, h, p) => Array.from({ length: h }, () => Array.from({ length: w }, () => (rnd() < p ? "#" : ".")).join(""));
 
-const gen = {
+// Generators by day, or by "day.part" where a part needs its own.
+const gen = ((g) => g[`${D}.${P}`] ?? g[D])({
   1: {
     edges() {
       const nums = shuffle([...Array(900).keys()].map((i) => i + 100));
@@ -231,6 +232,54 @@ const gen = {
       return lines(ls);
     },
   },
+  // Day 5 part 2: any number of presses on a four-digit screen. Buttons
+  // whose results straddle 9999 (appends of 1-5 digits, multiplies, oct,
+  // replaces that lengthen), leading zeros (0->B, A->0), long chains of
+  // divides and small sets that reach only a few values.
+  "5.2": {
+    edges() {
+      return [["empty", ""], ["newline only", "\n"], ["example", "[9] [*9] [/2] [1->9] [oct] [bksp]\n"],
+        ["like the real input", "[oct] [1->9] [*9] [*5] [/3] [6] [bksp] [9] [0->2]\n"],
+        ["one zero", "[0]"], ["only 0 reachable", "[*7] [/3] [bksp] [oct] [1->2]\n"],
+        ["doubling to 8192", "[1] [*2]\n"], ["4096 and oct", "[4096] [oct] [bksp]\n"], ["4095 and oct", "[4095] [oct]\n"],
+        ["four-digit append", "[9999] [bksp] [1234]\n"], ["five-digit append", "[10000] [00005] [3]\n"], ["leading zeros", "[007] [00] [*007] [/007] [01->002]\n"],
+        ["every digit", "[0] [1] [2] [3] [4] [5] [6] [7] [8] [9]\n"], ["everything", "[1] [*3] [/7] [oct] [bksp] [0->1] [1->0] [2->34] [->5] [9]\n"],
+        ["0->B on leading zeros", "[5] [*10] [0->7] [bksp]\n"], ["A->0 makes leading zeros", "[1] [2] [1->0] [*3]\n"], ["1->0 only", "[1] [1->0]\n"],
+        ["*10000 and /10000", "[3] [*10000] [/10000] [*9999] [/9999] [4]\n"], ["huge numbers", "[*99999999999999999999] [/99999999999999999999] [7] [99999999999]\n"],
+        ["empty A", "[->7] [3]\n"], ["empty B", "[12->] [12] [/2]\n"], ["long replaces", "[5] [5->55555] [55->5] [*3] [1234->9]\n"],
+        ["replace to 4+ digits", "[9] [9->99] [bksp]\n"], ["identity replace", "[3] [3->3] [*2]\n"], ["plus zero", "[+0]\n"],
+        ["tabs, CRLF, lines", "[3]\t[*7]\r\n[oct]\n\n  [1->4]\r\n"], ["no brackets", "5 *3 oct\n"],
+        ["20 buttons", Array.from({ length: 20 }, (_, i) => `[${i}]`).join(" ")]];
+    },
+    random() {
+      const digs = (n) => Array.from({ length: n }, () => int(0, 9)).join("");
+      const num = () => {
+        const r = rnd();
+        const n = r < 0.55 ? 1 : r < 0.8 ? 2 : r < 0.9 ? int(3, 4) : r < 0.97 ? 5 : int(6, 25);
+        let d = digs(n);
+        if (n > 1 && rnd() < 0.8) d = int(1, 9) + d.slice(1);
+        return d;
+      };
+      const btn = () => {
+        const k = pick(["app", "app", "app", "mul", "mul", "div", "div", "rep", "rep", "rep", "rep", "oct", "bksp"]);
+        if (k === "app") return num();
+        if (k === "mul") return "*" + num();
+        if (k === "div") { let d = num(); if (/^0+$/.test(d) && rnd() < 0.95) d = String(int(2, 9)); return "/" + d; }
+        if (k === "rep") {
+          const s = () => { const r = rnd(); return r < 0.8 ? String(int(0, 9)) : r < 0.95 ? digs(int(2, 3)) : r < 0.98 ? "" : digs(int(4, 6)); };
+          return s() + "->" + s();
+        }
+        return k;
+      };
+      const n = pick([1, 2, 3, 4, 5, 6, 8, 9, 9, 10, 12, int(1, 20)]);
+      let bs = Array.from({ length: n }, btn);
+      if (rnd() < 0.2) { const b = pick(bs); bs.splice(int(0, bs.length), 0, b); }
+      bs = bs.map((b) => (rnd() < 0.97 ? `[${b}]` : b));
+      if (rnd() < 0.8) return bs.join(" ") + (rnd() < 0.8 ? "\n" : "");
+      const ls = []; for (let i = 0; i < bs.length;) { const k = int(1, 5); ls.push(bs.slice(i, i + k).join(pick([" ", "  ", "\t"]))); i += k; }
+      return lines(ls);
+    },
+  },
   6: (() => {
     // n distinct IDs, drawn from 0..span (n <= span + 1).
     const distinct = (n, span) => {
@@ -291,7 +340,7 @@ const gen = {
       },
     };
   })(),
-}[D];
+});
 
 // Day 1: is the reference's answer decided by hash order (tie at 3rd place)?
 function tieAmbiguous(text) {
