@@ -219,20 +219,29 @@ unsafe fn lines(buf: *const u8, m: usize, t: *mut u64, vals: *mut u16) -> bool {
 // SAFETY: t[..SLOTS] writable; `val` gives at most MAX_FAST without CHECK.
 #[inline(always)]
 unsafe fn connect<const CHECK: bool>(t: *mut u64, ids: u64, mut nbs: u64, last: &mut u64, val: impl Fn(usize) -> u64) -> bool {
+    // Up to four connections a round: each loop round costs an epoch
+    // check (and Cranelift's spills). Against 4, one a round ran 7% more
+    // x86 instructions in all, 2 a round 2%, 8 or 16 13% (LLVM keeps the
+    // inner loop then).
     while nbs != 0 {
-        let bit = nbs & nbs.wrapping_neg();
-        let k = nbs.trailing_zeros() as usize;
-        nbs &= nbs - 1;
-        let before = ids & (bit - 1);
-        let a = val(63 - (before | 1).leading_zeros() as usize) + 1;
-        let a = if before != 0 { a } else { *last };
-        let b = val(k) + 1;
-        if CHECK && (a > MAX_FAST + 1) | (b > MAX_FAST + 1) {
-            return false;
-        }
-        unsafe {
-            insert(t, a as usize, b);
-            insert(t, b as usize, a);
+        for _ in 0..4 {
+            let bit = nbs & nbs.wrapping_neg();
+            let k = nbs.trailing_zeros() as usize;
+            nbs &= nbs - 1;
+            let before = ids & (bit - 1);
+            let a = val(63 - (before | 1).leading_zeros() as usize) + 1;
+            let a = if before != 0 { a } else { *last };
+            let b = val(k) + 1;
+            if CHECK && (a > MAX_FAST + 1) | (b > MAX_FAST + 1) {
+                return false;
+            }
+            unsafe {
+                insert(t, a as usize, b);
+                insert(t, b as usize, a);
+            }
+            if nbs == 0 {
+                break;
+            }
         }
     }
     if ids != 0 {
@@ -306,30 +315,35 @@ unsafe fn solve(
         v
     });
     let [v0, v1, v2, v3] = targets;
-    place(Grid { t, adj: &[] }, v0, v1, v2, v3, SLOTS as u32)
+    place(Grid { t, adj: core::ptr::null() }, v0, v1, v2, v3, SLOTS as u32)
 }
 
 // ---- The walk.
 
-// The adjacency lists: the fast table (adj empty) or the general path's.
+// The adjacency lists: the fast table (adj null) or the general path's.
 // One type for both, so `place` has two callers (wasm-opt inlines a
 // function with one into `_start`, where its loop ran out of registers).
+// Two pointers, so it is passed in registers (a third word, a slice's
+// length, can send it through the shadow stack).
 #[derive(Clone, Copy)]
-struct Grid<'a> {
+struct Grid {
     t: *const u64,
-    adj: &'a [[u32; 4]],
+    adj: *const [u32; 4],
 }
 
-impl Grid<'_> {
+impl Grid {
     // Node v's neighbours (nonzero) from the front, then zeros.
     #[inline(always)]
     fn nb(self, v: u32) -> [u32; 4] {
-        if self.adj.is_empty() {
-            // SAFETY: t has SLOTS entries; v is 0 or a slot from it.
-            let w = unsafe { *self.t.add(v as usize & (SLOTS - 1)) };
-            [w as u16 as u32, (w >> 16) as u16 as u32, (w >> 32) as u16 as u32, (w >> 48) as u32]
-        } else {
-            self.adj[v as usize]
+        // SAFETY: t has SLOTS entries and v is 0 or a slot from it; adj
+        // has an entry for every node, and v is 0 or a node from it.
+        unsafe {
+            if self.adj.is_null() {
+                let w = *self.t.add(v as usize & (SLOTS - 1));
+                [w as u16 as u32, (w >> 16) as u16 as u32, (w >> 32) as u16 as u32, (w >> 48) as u32]
+            } else {
+                *self.adj.add(v as usize)
+            }
         }
     }
 
@@ -460,14 +474,19 @@ unsafe fn to_edge_fast(t: *const u64, v: u32, limit: u32) -> u64 {
 // heading (dx, dy) is at (x - d dy, y + d dx).
 #[inline(never)]
 fn place(g: Grid, v0: u32, v1: u32, v2: u32, v3: u32, limit: u32) -> u64 {
-    let e = |v| {
+    // Each walk's landing and steps, kept packed until here (a closure
+    // returning a pair can go through the shadow stack).
+    #[inline(always)]
+    fn edge(g: Grid, v: u32, limit: u32) -> u64 {
         #[cfg(target_arch = "wasm32")]
-        let e = if g.adj.is_empty() { unsafe { to_edge_fast(g.t, v, limit) } } else { to_edge(g, v, limit) };
-        #[cfg(not(target_arch = "wasm32"))]
-        let e = to_edge(g, v, limit);
-        (e as u32, (e >> 32) as i64)
-    };
-    let ((b0, d0), (b1, d1), (b2, d2), (b3, d3)) = (e(v0), e(v1), e(v2), e(v3));
+        if g.adj.is_null() {
+            return unsafe { to_edge_fast(g.t, v, limit) };
+        }
+        to_edge(g, v, limit)
+    }
+    let (e0, e1, e2, e3) = (edge(g, v0, limit), edge(g, v1, limit), edge(g, v2, limit), edge(g, v3, limit));
+    let ((b0, d0), (b1, d1), (b2, d2), (b3, d3)) =
+        ((e0 as u32, (e0 >> 32) as i64), (e1 as u32, (e1 >> 32) as i64), (e2 as u32, (e2 >> 32) as i64), (e3 as u32, (e3 >> 32) as i64));
     // Round the boundary: (x, y) heading (dx, dy) was where the walk
     // stood at step `from` (the start or the last corner), so step i is
     // at (x, y) + (i - from) (dx, dy). The inner loop only steps on to
@@ -655,7 +674,7 @@ fn general(text: &[u8], t: &[u64], keys: &mut [u32], vals: &mut [u32], adj: &mut
         v => v,
     });
     let [v0, v1, v2, v3] = targets;
-    place(Grid { t: core::ptr::null(), adj: g.adj }, v0, v1, v2, v3, n)
+    place(Grid { t: core::ptr::null(), adj: g.adj.as_ptr() }, v0, v1, v2, v3, n)
 }
 
 #[cfg(not(target_os = "wasi"))]
