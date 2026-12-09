@@ -23,7 +23,7 @@ if (!globalThis.gc) {
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const [D, P] = process.argv.slice(2, 4).map(Number);
 const N = Number(process.argv[4] ?? 2000), seed = Number(process.argv[5] ?? 1);
-if (![1, 2, 3, 4, 5, 6].includes(D) || ![1, 2].includes(P) || !(N >= 0)) {
+if (![1, 2, 3, 4, 5, 6, 9].includes(D) || ![1, 2].includes(P) || !(N >= 0)) {
   console.error("usage: node tools/fuzz.mjs <day> <part> [N=2000] [seed=1]");
   process.exit(2);
 }
@@ -288,6 +288,84 @@ const gen = {
         // A few IDs past the fast path's range.
         if (kind !== "huge" && rnd() < 0.15) for (let k = int(1, 3); k--;) ids[int(0, n - 1)] = int(65535, 70000) + k * 100000;
         return grid(s, ids, { pBoth: pick([0, 0, 0.1, 0.5, 1]), pSplit: pick([0, 0, 0.1]), pZero: pick([0, 0, 0, 0.05]) });
+      },
+    };
+  })(),
+  9: (() => {
+    // Day 9 boards. A loop board: 2x2 blocks, each a small loop, some
+    // blocks obstructions; adjacent loops merged along a random spanning
+    // tree of the blocks (one loop through every trace tile: part 2's
+    // kind; blocks cut off from the biggest piece become obstructions) or
+    // along random block pairs (`loops`: many loops, part 1's kind). Then
+    // (odd) a row or column of obstructions, each trace damaged ('.') with
+    // probability p, and (`noise`) a few tiles changed at random.
+    const SH = { 5: "|", 10: "-", 6: "F", 12: "7", 3: "L", 9: "J" }; // U1 R2 D4 L8
+    const board = (bw, bh, { pWall = 0, loops = false, pMerge = 0.5, p = 0.5, noise = 0, padR = false, padB = false } = {}) => {
+      const W = 2 * bw, H = 2 * bh;
+      const m = Array.from({ length: H }, () => new Array(W).fill(0));
+      const wall = Array.from({ length: bh * bw }, () => rnd() < pWall);
+      // Union-find over blocks.
+      const par = wall.map((_, i) => i), find = (x) => (par[x] === x ? x : (par[x] = find(par[x])));
+      const pairs = [];
+      for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+        const i = y * bw + x;
+        if (wall[i]) continue;
+        const [r, c] = [2 * y, 2 * x];
+        m[r][c] |= 2 | 4; m[r][c + 1] |= 8 | 4; m[r + 1][c] |= 1 | 2; m[r + 1][c + 1] |= 1 | 8;
+        if (x + 1 < bw && !wall[i + 1]) pairs.push([i, i + 1, true]);
+        if (y + 1 < bh && !wall[i + bw]) pairs.push([i, i + bw, false]);
+      }
+      for (const [a, b, horiz] of shuffle(pairs)) {
+        if (loops ? rnd() >= pMerge : find(a) === find(b)) continue;
+        if (find(a) === find(b)) continue; // a merge within one loop would split it
+        par[find(a)] = find(b);
+        const [r, c] = [2 * Math.floor(a / bw), 2 * (a % bw)];
+        if (horiz) { // drop a's right side and b's left side, join the rows
+          m[r][c + 1] ^= 4 | 2; m[r + 1][c + 1] ^= 1 | 2; m[r][c + 2] ^= 4 | 8; m[r + 1][c + 2] ^= 1 | 8;
+        } else { // drop a's bottom and b's top, join the columns
+          m[r + 1][c] ^= 2 | 4; m[r + 1][c + 1] ^= 8 | 4; m[r + 2][c] ^= 2 | 1; m[r + 2][c + 1] ^= 8 | 1;
+        }
+      }
+      if (!loops) { // keep the biggest piece only
+        const size = new Map(); wall.forEach((w, i) => { if (!w) size.set(find(i), (size.get(find(i)) ?? 0) + 1); });
+        let best = -1, bs = 0; for (const [k, v] of size) if (v > bs) { best = k; bs = v; }
+        wall.forEach((w, i) => { if (!w && find(i) !== best) { const [r, c] = [2 * Math.floor(i / bw), 2 * (i % bw)]; m[r][c] = m[r][c + 1] = m[r + 1][c] = m[r + 1][c + 1] = 0; } });
+      }
+      let ls = m.map((row) => row.map((v) => (v ? (rnd() < p ? "." : SH[v]) : "#")));
+      if (padR) { const right = rnd() < 0.5; ls.forEach((row) => (right ? row.push("#") : row.unshift("#"))); }
+      if (padB) { const row = new Array(ls[0]?.length ?? 0).fill("#"); if (rnd() < 0.5) ls.push(row); else ls.unshift(row); }
+      for (let k = noise; k-- > 0 && ls.length;) { const r = int(0, ls.length - 1), c = int(0, ls[0].length - 1); ls[r][c] = pick([..."#.|-F7LJ"]); }
+      return ls.map((row) => row.join(""));
+    };
+    const sz = () => pick([1, 1, 2, 2, 3, 4, 5, 8, int(1, 12), int(1, 40)]);
+    return {
+      edges() {
+        const big = (bw, bh, o) => lines(board(bw, bh, o), false, true);
+        return [["empty", ""], ["newline only", "\n"], ["single '#'", "#"], ["single '.'", "."], ["2x2 all '.'", "..\n..\n"],
+          ["2x2 loop", "F7\nLJ\n"], ["2x2 loop, CRLF, no final newline", "F7\r\nLJ"], ["example 2", "F-7\n|#|\nL-J\n"],
+          ["3x3 all '.'", "...\n...\n...\n"], ["4x4 all '.'", "....\n....\n....\n....\n"], ["bare CR", "F7\rLJ\n"],
+          ["blank line", "F7\nLJ\n\n"], ["ragged rows", "F7\nLJ.\n"], ["bad byte", "F7\nLx\n"], ["a trace facing the edge", "-7\nLJ\n"],
+          ["two loops", "F7F7\nLJLJ\n"], ["two loops, damaged", "F..7\nL..J\n"],
+          ["2 x 50000", lines(["F" + "-".repeat(49998) + "7", "L" + ".".repeat(49998) + "J"])],
+          ["40000 x 2", lines(["F7", ...Array(39998).fill(".."), "LJ"])],
+          ["one 1 MiB row of '#'", "#".repeat(2 ** 20)],
+          ["140x140 like the real input", big(70, 70, { pWall: 0.03, p: 0.67 })],
+          ["141x141 like the real input, CRLF", lines(board(70, 70, { pWall: 0.03, p: 0.67, padR: true, padB: true }), true, true)],
+          ["140x140, many loops", big(70, 70, { pWall: 0.03, loops: true, pMerge: 0.7, p: 0.5 })],
+          ["140x140 all damaged", big(70, 70, { p: 1 })],
+          ["~0.7 MiB loop, lightly damaged", big(420, 420, { pWall: 0.02, p: 0.1 })]];
+      },
+      random() {
+        const kind = pick(["loop", "loop", "loop", "loops", "noise", "chars"]);
+        if (kind === "chars") { // hostile: random tiles
+          const w = int(1, 12), h = int(1, 12), a = pick(["#.|-F7LJ", ".|-F7LJ", "..#", ".F7LJ"]);
+          return lines(Array.from({ length: h }, () => Array.from({ length: w }, () => pick([...a])).join("")));
+        }
+        return lines(board(sz(), sz(), {
+          pWall: pick([0, 0, 0.05, 0.1, 0.3]), loops: kind === "loops", pMerge: pick([0.3, 0.7, 0.95]),
+          p: pick([0, 0.1, 0.3, 0.5, 0.67, 0.8, 0.9, 1]), noise: kind === "noise" ? int(1, 3) : 0,
+          padR: rnd() < 0.2, padB: rnd() < 0.2,
+        }));
       },
     };
   })(),
