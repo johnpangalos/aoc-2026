@@ -23,7 +23,7 @@ if (!globalThis.gc) {
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const [D, P] = process.argv.slice(2, 4).map(Number);
 const N = Number(process.argv[4] ?? 2000), seed = Number(process.argv[5] ?? 1);
-if (![1, 2, 3, 4, 5, 6].includes(D) || ![1, 2].includes(P) || !(N >= 0)) {
+if (![1, 2, 3, 4, 5, 6, 7].includes(D) || ![1, 2].includes(P) || !(N >= 0)) {
   console.error("usage: node tools/fuzz.mjs <day> <part> [N=2000] [seed=1]");
   process.exit(2);
 }
@@ -288,6 +288,234 @@ const gen = {
         // A few IDs past the fast path's range.
         if (kind !== "huge" && rnd() < 0.15) for (let k = int(1, 3); k--;) ids[int(0, n - 1)] = int(65535, 70000) + k * 100000;
         return grid(s, ids, { pBoth: pick([0, 0, 0.1, 0.5, 1]), pSplit: pick([0, 0, 0.1]), pZero: pick([0, 0, 0, 0.05]) });
+      },
+    };
+  })(),
+  7: (() => {
+    // Day 7: locations and linear statements ("at", "from", "between").
+    // Random systems are built around planted coordinates (kept x4, so
+    // halves and quarters are exact), so every statement holds: anchors,
+    // floating locations, new locations from either side of a statement
+    // (forwards, or backwards: "Q is d from L", "A is between L and B"),
+    // then redundant ones between existing locations. The target is renamed
+    // onto a location the system determines (rank mod a prime), more often
+    // one that local propagation can't reach.
+    const T = P === 1 ? "SHOVEL" : "X";
+    const MODP = 1000003;
+    const nameSet = new Set([T]);
+    const freshName = (long) => {
+      for (;;) {
+        const n = long ? int(7, 14) : pick([1, 2, 2, 3, 3, 4, 4, 5, 6]);
+        const s = Array.from({ length: n }, () => String.fromCharCode(65 + int(0, 25))).join("");
+        if (!nameSet.has(s)) { nameSet.add(s); return s; }
+      }
+    };
+    // Numbers: "at" as -?digits, "from" with a sign; zero padding sometimes.
+    const pad = (s, z) => (z && rnd() < z ? "0".repeat(int(1, 3)) + s : s);
+    const atNum = (v, z) => (v < 0n ? "-" + pad(String(-v), z) : pad(String(v), z));
+    const sNum = (v, z) => (v < 0n ? "-" : "+") + pad(String(v < 0n ? -v : v), z);
+    // Determined locations (rank mod a prime) and those local propagation
+    // reaches. eqs: [[loc, coef], ...] lists.
+    function analyse(n, eqs) {
+      const md = (a) => ((a % MODP) + MODP) % MODP;
+      const inv = (a) => { let r = 1, b = md(a), e = MODP - 2; while (e) { if (e & 1) r = Number(BigInt(r) * BigInt(b) % BigInt(MODP)); b = Number(BigInt(b) * BigInt(b) % BigInt(MODP)); e >>= 1; } return r; };
+      const mul = (a, b) => Number(BigInt(a) * BigInt(b) % BigInt(MODP));
+      const piv = new Map();
+      for (const e of eqs) {
+        let row = new Map();
+        for (const [v, c] of e) row.set(v, md((row.get(v) ?? 0) + c));
+        for (const [v, c] of [...row]) if (!c) row.delete(v);
+        for (;;) {
+          if (!row.size) break;
+          const v = Math.min(...row.keys());
+          const p = piv.get(v);
+          if (!p) { const k = inv(row.get(v)); for (const [u, c] of row) row.set(u, mul(c, k)); piv.set(v, row); break; }
+          const c = row.get(v);
+          for (const [u, d] of p) { const x = md((row.get(u) ?? 0) - mul(c, d)); if (x) row.set(u, x); else row.delete(u); }
+        }
+      }
+      const vs = [...piv.keys()].sort((a, b) => b - a);
+      for (const v of vs) {
+        const row = piv.get(v);
+        for (const u of [...row.keys()]) {
+          if (u === v || !piv.has(u) || !row.has(u)) continue;
+          const c = row.get(u);
+          for (const [w, d] of piv.get(u)) { const x = md((row.get(w) ?? 0) - mul(c, d)); if (x) row.set(w, x); else row.delete(w); }
+        }
+      }
+      const det = new Set([...piv].filter(([, r]) => r.size === 1).map(([v]) => v));
+      const known = new Set();
+      for (let ch = true; ch;) {
+        ch = false;
+        for (const e of eqs) {
+          const un = [...new Set(e.filter(([v, c]) => c && !known.has(v)).map(([v]) => v))];
+          if (un.length === 1) { known.add(un[0]); ch = true; }
+        }
+      }
+      return { det, known };
+    }
+    // A random system: n locations, roughly m statements.
+    function system({ n = 20, anchors = 2, floating = 2, redundant = 0.3, scale = 1000n, frac = 0.3, back = 0.5, zero = 0, long = 0, tri = 0 } = {}) {
+      const pos = []; // [x4, y4] BigInt
+      const names = [];
+      const st = []; // [text, eq]
+      const eqs = [];
+      const add = (text, eq) => { st.push(text); eqs.push(eq); };
+      const rint = () => BigInt(int(-1e6, 1e6)) * scale / 1000000n;
+      const newLoc = (p) => { pos.push(p); names.push(freshName(rnd() < long)); return pos.length - 1; };
+      const isInt = (p) => p[0] % 4n === 0n && p[1] % 4n === 0n;
+      const sameFrac = (p, q) => (p[0] - q[0]) % 4n === 0n && (p[1] - q[1]) % 4n === 0n;
+      const N = (i) => () => names[i];
+      for (let i = 0; i < anchors; i++) { const l = newLoc([4n * rint(), 4n * rint()]); add([N(l), " is at ", () => atNum(pos[l][0] / 4n, zero) + "," + atNum(pos[l][1] / 4n, zero)], [[l, 1]]); }
+      for (let i = 0; i < floating; i++) {
+        const f = () => 4n * rint() + (rnd() < frac ? BigInt(pick([1, 2, 3])) : 0n);
+        newLoc([f(), f()]);
+      }
+      while (pos.length < n) {
+        const k = pos.length ? pick(["at", "from", "from", "between", "between", "between"]) : "at";
+        const any = () => int(0, pos.length - 1);
+        if (k === "at") {
+          const l = newLoc([4n * rint(), 4n * rint()]);
+          add([N(l), " is at ", () => atNum(pos[l][0] / 4n, zero) + "," + atNum(pos[l][1] / 4n, zero)], [[l, 1]]);
+        } else if (k === "from") {
+          const q = any(), d = [4n * BigInt(int(-500, 500)), 4n * BigInt(int(-500, 500))];
+          const l = newLoc([pos[q][0] + d[0], pos[q][1] + d[1]]);
+          const ds = (s) => sNum(s * d[0] / 4n, zero) + "," + sNum(s * d[1] / 4n, zero);
+          if (rnd() < back) add([N(q), " is " + ds(-1n) + " from ", N(l)], [[q, 1], [l, -1]]);
+          else add([N(l), " is " + ds(1n) + " from ", N(q)], [[l, 1], [q, -1]]);
+        } else {
+          const a = any(), b = any();
+          const role = rnd() < back ? pick(["A", "B"]) : "Z";
+          let z, x, y;
+          if (role === "Z") {
+            const s = [pos[a][0] + pos[b][0], pos[a][1] + pos[b][1]];
+            if (s[0] % 2n || s[1] % 2n) continue;
+            z = newLoc([s[0] / 2n, s[1] / 2n]); [x, y] = [a, b];
+          } else {
+            // a is the midpoint of b and the new location.
+            const l = newLoc([2n * pos[a][0] - pos[b][0], 2n * pos[a][1] - pos[b][1]]);
+            z = a; [x, y] = role === "A" ? [l, b] : [b, l];
+          }
+          add([N(z), " is between ", N(x), " and ", N(y)], [[z, 2], [x, -1], [y, -1]]);
+        }
+      }
+      // Gadgets only elimination solves: P = (Q + R) / 2 and Q' = (P' + R') / 2
+      // with P' ~ P, R' ~ R, Q' ~ Q by "from" (2P - Q - R and 2Q - P - R on
+      // the same three groups give P - Q / 3), Q often anchored.
+      for (let g = 0; g < tri; g++) {
+        const q = newLoc([4n * rint(), 4n * rint()]);
+        const r = newLoc([pos[q][0] + 8n * BigInt(int(-150, 150)), pos[q][1] + 8n * BigInt(int(-150, 150))]);
+        const pp = newLoc([(pos[q][0] + pos[r][0]) / 2n, (pos[q][1] + pos[r][1]) / 2n]);
+        add([N(pp), " is between ", N(q), " and ", N(r)], [[pp, 2], [q, -1], [r, -1]]);
+        const d = [4n * BigInt(int(-50, 50)), 4n * BigInt(int(-50, 50))], e = [4n * BigInt(int(-50, 50)), 4n * BigInt(int(-50, 50))];
+        // All whole: P' + R' even.
+        for (const k of [0, 1]) if ((pos[pp][k] + d[k] + pos[r][k] + e[k]) % 8n) e[k] += 4n;
+        const p2 = newLoc([pos[pp][0] + d[0], pos[pp][1] + d[1]]), r2 = newLoc([pos[r][0] + e[0], pos[r][1] + e[1]]);
+        add([N(p2), " is " + sNum(d[0] / 4n, zero) + "," + sNum(d[1] / 4n, zero) + " from ", N(pp)], [[p2, 1], [pp, -1]]);
+        add([N(r), " is " + sNum(-e[0] / 4n, zero) + "," + sNum(-e[1] / 4n, zero) + " from ", N(r2)], [[r, 1], [r2, -1]]);
+        const s2 = [pos[p2][0] + pos[r2][0], pos[p2][1] + pos[r2][1]];
+        if (s2[0] % 2n || s2[1] % 2n) continue;
+        const q2 = newLoc([s2[0] / 2n, s2[1] / 2n]);
+        add([N(q2), " is between ", N(p2), " and ", N(r2)], [[q2, 2], [p2, -1], [r2, -1]]);
+        if ((pos[q2][0] - pos[q][0]) % 4n === 0n && (pos[q2][1] - pos[q][1]) % 4n === 0n)
+          add([N(q2), " is " + sNum((pos[q2][0] - pos[q][0]) / 4n, zero) + "," + sNum((pos[q2][1] - pos[q][1]) / 4n, zero) + " from ", N(q)], [[q2, 1], [q, -1]]);
+        if (rnd() < 0.7) add([N(q), " is at ", () => atNum(pos[q][0] / 4n, zero) + "," + atNum(pos[q][1] / 4n, zero)], [[q, 1]]);
+      }
+      // Redundant statements between existing locations.
+      const extra = Math.round(pos.length * redundant);
+      for (let i = 0, tries = 0; i < extra && tries < 50 * extra; tries++) {
+        const p = int(0, pos.length - 1), q = int(0, pos.length - 1);
+        if (rnd() < 0.2 && isInt(pos[p])) { add([N(p), " is at ", () => atNum(pos[p][0] / 4n, zero) + "," + atNum(pos[p][1] / 4n, zero)], [[p, 1]]); i++; continue; }
+        if (p === q || !sameFrac(pos[p], pos[q])) continue;
+        const d = [(pos[p][0] - pos[q][0]) / 4n, (pos[p][1] - pos[q][1]) / 4n];
+        add([N(p), " is " + sNum(d[0], zero) + "," + sNum(d[1], zero) + " from ", N(q)], [[p, 1], [q, -1]]);
+        i++;
+      }
+      return { pos, names, st, eqs };
+    }
+    // Picks the target (determined, and with probability `far` one that
+    // propagation doesn't reach), renames it, and renders the lines.
+    function render(sys, { far = 0.6, integer = 0.9, blank = 0, crlf, trail } = {}) {
+      const { pos, names, st, eqs } = sys;
+      const { det, known } = analyse(pos.length, eqs);
+      const isInt = (i) => pos[i][0] % 4n === 0n && pos[i][1] % 4n === 0n;
+      let cands = [...det].filter((i) => (rnd() < integer ? isInt(i) : true));
+      const farC = cands.filter((i) => !known.has(i));
+      if (farC.length && rnd() < far) cands = farC;
+      if (!cands.length) cands = [...Array(pos.length).keys()];
+      const t = pick(cands);
+      names[t] = T;
+      const ls = shuffle(st.map((parts) => parts.map((p) => (typeof p === "function" ? p() : p)).join("")));
+      for (let i = 0; i < ls.length; i++) if (rnd() < blank) ls.splice(i, 0, "");
+      return lines(ls, crlf, trail);
+    }
+    const sys = (o, r) => render(system(o), r);
+    const example = "A is at 10606,13707\nB is +17,-161 from A\nC is -91,+60 from D\nE is at 10379,13888\nG is +0,-0 from H\nSHOVEL is between F and C\nF is at 9960,13817\nD is between E and B\n";
+    // Lines up to ~1 MiB: a long chain of "from" and "between" from an anchor.
+    function big(lim, { longNames = false } = {}) {
+      const out = [`${T} is at 1,2`];
+      let len = out[0].length + 1, i = 0;
+      const nm = (k) => (longNames ? "Q".repeat(3000) : "") + k.toString(26).toUpperCase().replace(/[0-9]/g, (d) => "QRSTUVWXYZ"[d]) + "P";
+      let prev = T;
+      while (len < lim) {
+        const n = nm(i++);
+        const s = rnd() < 0.5 ? `${n} is +${int(0, 9)},-${int(0, 9)} from ${prev}` : `${n} is between ${prev} and ${prev}`;
+        if (len + s.length + 1 > lim) break;
+        out.push(s); len += s.length + 1; prev = n;
+      }
+      return out.join("\n") + "\n";
+    }
+    return {
+      edges() {
+        const t = T;
+        return [["empty", ""], ["newline only", "\n"], ["example", example], ["example, CRLF, no final newline", example.replace(/\n/g, "\r\n").slice(0, -2)],
+          ["target at", `${t} is at 5,-7\n`], ["target at, no newline", `${t} is at 5,-7`], ["target missing", "A is at 1,2\n"],
+          ["target floats", `${t} is +1,+2 from A\n`], ["target at a half", `A is at 1,2\nB is at 2,2\n${t} is between A and B\n`],
+          ["inconsistent", `${t} is at 1,2\n${t} is at 1,3\n`], ["consistent twice", `${t} is at 1,2\n${t} is at 1,2\nA is +0,+0 from ${t}\n`],
+          ["self from", `${t} is at 1,2\n${t} is +0,-0 from ${t}\n`], ["self between", `${t} is at 1,2\n${t} is between ${t} and ${t}\n`],
+          ["midpoint of itself", `A is at 4,4\n${t} is between A and ${t}\n`], ["between twice", `A is at 0,0\nB is at 2,4\n${t} is between A and B\n${t} is between B and A\n`],
+          ["leading zeros", `${t} is at 0007,-0003\n`], ["minus zero", `${t} is at -0,-00\n`], ["plus in at", `${t} is at +5,3\n`],
+          ["no sign in from", `A is at 1,1\n${t} is 5,3 from A\n`], ["space", `${t} is at 1, 2\n`], ["tab", `${t} is at\t1,2\n`],
+          ["lowercase", `${t} is at 1,2\nb is at 3,4\n`], ["blank lines", `\n\nA is at 1,2\n\r\n${t} is +1,+1 from A\n\n`],
+          ["CR CR LF", `${t} is at 1,2\r\r\n`], ["bare CR", `A is at 1,2\r${t} is at 3,4\n`], ["no final newline, CR", `${t} is at 1,2\r`],
+          ["i64 edges", `A is at 9223372036854775807,-9223372036854775808\n${t} is -9223372036854775807,+9223372036854775807 from A\n`],
+          ["past i64", `${t} is at 9223372036854775808,1\n`], ["many digits", `${t} is at 000000000000000000000000000001,2\n`],
+          ["2^28 edges", `A is at 268435455,-268435455\nB is at 268435456,0\n${t} is between A and B\n`],
+          ["offsets past 2^30", `A is at 0,0\nB is +268435455,+268435455 from A\nC is +268435455,+268435455 from B\nD is +268435455,+268435455 from C\nE is +268435455,+268435455 from D\nF is +268435455,+268435455 from E\n${t} is between A and F\n`],
+          ["quarters", `A is at 0,0\nB is at 1,1\nC is between A and B\nD is between A and C\nE is between D and C\nF is between A and D\n${t} is +3,+5 from F\nG is between ${t} and F\nH is at 12,4\nI is between G and H\n`],
+          ["7-letter names", `ABCDEFG is at 1,2\n${t} is +1,+1 from ABCDEFG\n`], ["6 and 7 letters", `ABCDEF is at 1,2\nABCDEFG is at 3,4\n${t} is between ABCDEF and ABCDEFG\n`],
+          ["4 KiB name", `${"A".repeat(5000)} is at 1,2\n${t} is -1,-2 from ${"A".repeat(5000)}\n`],
+          ["pair rule", `K is at 10,20\nA is +1,+1 from P\nZ is between P and K\nW is +3,-3 from Z\n${t} is between A and W\nQ is +7,+7 from ${t}\nR is between W and Q\n`],
+          ["three-way", sys({ n: 0, anchors: 1, floating: 0, redundant: 0, frac: 0, tri: 2 }, { far: 1 })],
+          ["needs elimination", (() => { const s = system({ n: 40, anchors: 2, floating: 6, redundant: 0.4 }); return render(s, { far: 1 }); })()],
+          ["2000 names", sys({ n: 2000, anchors: 3, floating: 3, redundant: 0.1 })],
+          ["3000 statements", sys({ n: 2500, anchors: 30, floating: 0, redundant: 0.2, back: 0.3 })],
+          ["~1 MiB chain", big(2 ** 20 - 64)], ["~1 MiB, long names", big(2 ** 20 - 3200, { longNames: true })],
+          ["like the real input", sys({ n: 917, anchors: 100, floating: 60, redundant: 0.05, scale: 30000n }, { far: 1 })]];
+      },
+      random() {
+        const kind = pick(["small", "small", "mid", "mid", "mid", "floaty", "floaty", "frac", "big", "huge", "long", "hostile", "tri", "tri"]);
+        const o = {
+          small: { n: int(1, 8), anchors: int(0, 2), floating: int(0, 2), redundant: pick([0, 0.3, 1]) },
+          mid: { n: int(10, 60), anchors: int(1, 4), floating: int(0, 6), redundant: pick([0.1, 0.3, 0.6]) },
+          floaty: { n: int(20, 120), anchors: int(1, 3), floating: int(3, 12), redundant: pick([0.2, 0.4, 0.8]), back: 0.7 },
+          frac: { n: int(10, 80), anchors: int(1, 3), floating: int(1, 8), redundant: 0.3, frac: 0.8 },
+          big: { n: int(200, 900), anchors: int(5, 60), floating: int(5, 50), redundant: pick([0.05, 0.1, 0.2]), scale: 30000n },
+          huge: { n: int(5, 40), anchors: int(1, 3), floating: int(0, 4), redundant: 0.3, scale: pick([1n << 26n, 1n << 29n, 1n << 40n, 1n << 60n]) },
+          long: { n: int(5, 60), anchors: int(1, 3), floating: int(0, 4), redundant: 0.3, long: pick([0.05, 0.3]) },
+          hostile: { n: int(2, 30), anchors: int(0, 3), floating: int(0, 4), redundant: 0.5, zero: 0.3 },
+          tri: { n: int(0, 30), anchors: int(0, 3), floating: int(0, 3), redundant: pick([0, 0.1, 0.3]), frac: 0, tri: int(1, 3) },
+        }[kind];
+        let text = render(system(o), { far: pick([0, 0.6, 1]), integer: pick([0.9, 1, 0.5]), blank: kind === "hostile" ? 0.05 : 0 });
+        if (kind === "hostile" && rnd() < 0.5) {
+          // One broken or odd line somewhere (most are rejected).
+          const ls = text.split("\n");
+          const i = int(0, Math.max(0, ls.length - 1));
+          ls[i] = pick([(s) => s.replace(" is ", "  is "), (s) => s.replace(/\d/, "x"), (s) => s + " ", (s) => s.replace(/,/, ", "),
+            (s) => s.toLowerCase(), (s) => s.replace("+", ""), (s) => s + "\r", (s) => "", (s) => s.replace(/[A-Z]+/, (m) => m + "AB")])(ls[i]);
+          text = ls.join("\n");
+        }
+        return text;
       },
     };
   })(),

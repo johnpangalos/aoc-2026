@@ -1,0 +1,10 @@
+K is at 10,20
+Z is between P and K
+Q is +1,+1 from P
+ZZ is +3,-1 from Z
+SHOVEL is between K and L
+PP is -5,+2 from P
+M is at 0,0
+ZZ is between PP and X
+N is between M and Q
+L is at 30,-4
